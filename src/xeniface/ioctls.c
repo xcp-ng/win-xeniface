@@ -374,10 +374,11 @@ XenIfaceIoctl(
 
 done:
 
-    Irp->IoStatus.Status = status;
-
-    if (status != STATUS_PENDING)
+    // A pending request can already belong to a cancellation/cleanup worker.
+    if (status != STATUS_PENDING) {
+        Irp->IoStatus.Status = status;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    }
 
     return status;
 }
