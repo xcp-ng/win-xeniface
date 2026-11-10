@@ -100,10 +100,10 @@ CsqPeekNextIrp(
 
             BOOL Match = TargetContext->Type == Context->Type &&
                          TargetContext->Process == Context->Process;
-            if (TargetContext->UseRequestId)
-                Match = Match &&
-                        TargetContext->UseRequestId == Context->UseRequestId &&
-                        TargetContext->RequestId == Context->RequestId;
+            if (TargetContext->UseRequestId != Context->UseRequestId)
+                Match = FALSE;
+            else if (TargetContext->UseRequestId)
+                Match = Match && (TargetContext->RequestId == Context->RequestId);
             else
                 Match = Match && (TargetContext->UserVa == Context->UserVa);
 
