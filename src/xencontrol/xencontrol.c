@@ -589,6 +589,215 @@ XcGnttabUnmapForeignPages(
     return Status;
 }
 
+/* XcOpen uses FILE_FLAG_OVERLAPPED for legacy grant/map requests, which stay
+ * pending until revoke/unmap. The synchronous APIs below share that handle and
+ * must still supply an OVERLAPPED and event.
+ */
+_Success_(return == ERROR_SUCCESS)
+static DWORD
+XcGnttabControl(
+    _In_ PXENCONTROL_CONTEXT              Xc,
+    _In_ DWORD                            Code,
+    _In_reads_bytes_(InSize) PVOID        In,
+    _In_ DWORD                            InSize,
+    _Out_writes_bytes_opt_(OutSize) PVOID Out,
+    _In_ DWORD                            OutSize
+    )
+{
+    OVERLAPPED Overlapped = {0};
+    DWORD Returned = 0, Status = ERROR_SUCCESS;
+    BOOL Success;
+
+    Overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (Overlapped.hEvent == NULL)
+        return GetLastError();
+
+    Success = DeviceIoControl(Xc->XenIface, Code, In, InSize, Out, OutSize,
+                              &Returned, &Overlapped);
+    if (!Success) {
+        Status = GetLastError();
+        if (Status == ERROR_IO_PENDING) {
+            Success = GetOverlappedResult(Xc->XenIface, &Overlapped, &Returned, TRUE);
+            Status = Success ? ERROR_SUCCESS : GetLastError();
+        }
+    }
+
+    if (Status == ERROR_SUCCESS && Returned != OutSize)
+        Status = ERROR_INVALID_DATA;
+
+    CloseHandle(Overlapped.hEvent);
+    return Status;
+}
+
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabCreateMapping(
+    _In_ PXENCONTROL_CONTEXT        Xc,
+    _In_ USHORT                     RemoteDomain,
+    _In_ ULONG                      NumberPages,
+    _In_ ULONG                      NotifyOffset,
+    _In_ ULONG                      NotifyPort,
+    _In_ XENIFACE_GNTTAB_PAGE_FLAGS Flags,
+    _Out_ ULONGLONG                 *Id
+    )
+{
+    XENIFACE_GNTTAB_CREATE_MAPPING_IN In = {0};
+    XENIFACE_GNTTAB_MAPPING_ID Out = {0};
+    DWORD Status;
+
+    if (Id != NULL)
+        *Id = 0;
+
+    if (Xc == NULL || Id == NULL || NumberPages == 0 ||
+        NumberPages > XENIFACE_GNTTAB_MAPPING_COUNT_MAX)
+        return ERROR_INVALID_PARAMETER;
+
+    In.NumberPages = NumberPages;
+    In.RemoteDomain = RemoteDomain;
+    In.Flags = Flags;
+    In.NotifyOffset = NotifyOffset;
+    In.NotifyPort = NotifyPort;
+    Status = XcGnttabControl(Xc, IOCTL_XENIFACE_GNTTAB_CREATE_MAPPING,
+                             &In, sizeof(In), &Out, sizeof(Out));
+
+    if (Status == ERROR_SUCCESS && Out.Id == 0)
+        Status = ERROR_INVALID_DATA;
+
+    if (Status == ERROR_INVALID_DATA && Out.Id != 0)
+        (VOID)XcGnttabUnmapPages(Xc, Out.Id);
+
+    if (Status == ERROR_SUCCESS)
+        *Id = Out.Id;
+
+    return Status;
+}
+
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabMapBatch(
+    _In_ PXENCONTROL_CONTEXT            Xc,
+    _In_ ULONGLONG                      Id,
+    _In_ ULONG                          Offset,
+    _In_ ULONG                          NumberPages,
+    _In_reads_(NumberPages) const ULONG *References,
+    _Out_ LONG                          *BatchStatus,
+    _Out_writes_(NumberPages) LONG      *Results
+    )
+{
+    // Keep 64-bit alignment: two ULONGLONGs for Id, Offset and NumberPages.
+    // Each remaining ULONGLONG holds two 32-bit grant references.
+    ULONGLONG InBuffer[2 + XENIFACE_GNTTAB_BATCH_COUNT_MAX / 2];
+    // One LONG for the overall batch status, followed by per-page results.
+    LONG OutBuffer[1 + XENIFACE_GNTTAB_BATCH_COUNT_MAX];
+    XENIFACE_GNTTAB_MAP_BATCH_IN *In = (PVOID)InBuffer;
+    XENIFACE_GNTTAB_BATCH_OUT *Out = (PVOID)OutBuffer;
+    DWORD Status, InSize, OutSize;
+
+    if (NumberPages == 0 || NumberPages > XENIFACE_GNTTAB_BATCH_COUNT_MAX ||
+        References == NULL || BatchStatus == NULL || Results == NULL)
+        return ERROR_INVALID_PARAMETER;
+
+    In->Id = Id;
+    In->Offset = Offset;
+    In->NumberPages = NumberPages;
+    memcpy(In->References, References, NumberPages * sizeof(ULONG));
+    InSize = (DWORD)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_BATCH_IN, References[NumberPages]);
+    OutSize = (DWORD)FIELD_OFFSET(XENIFACE_GNTTAB_BATCH_OUT, Results[NumberPages]);
+    Status = XcGnttabControl(Xc, IOCTL_XENIFACE_GNTTAB_MAP_BATCH, In, InSize, Out, OutSize);
+
+    if (Status == ERROR_SUCCESS) {
+        *BatchStatus = Out->Status;
+        memcpy(Results, Out->Results, NumberPages * sizeof(LONG));
+    }
+    return Status;
+}
+
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabCreateUserView(
+    _In_ PXENCONTROL_CONTEXT Xc,
+    _In_ ULONGLONG           Id,
+    _Outptr_ PVOID           *Address
+    )
+{
+    XENIFACE_GNTTAB_MAPPING_ID In;
+    XENIFACE_GNTTAB_CREATE_USER_VIEW_OUT Out;
+    DWORD Status;
+
+    if (Address == NULL)
+        return ERROR_INVALID_PARAMETER;
+
+    *Address = NULL;
+    In.Id = Id;
+    Status = XcGnttabControl(Xc, IOCTL_XENIFACE_GNTTAB_CREATE_USER_VIEW,
+                             &In, sizeof(In), &Out, sizeof(Out));
+
+    if (Status == ERROR_SUCCESS)
+        *Address = (PVOID)Out.Address;
+    return Status;
+}
+
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabUnmapBatch(
+    _In_ PXENCONTROL_CONTEXT       Xc,
+    _In_ ULONGLONG                 Id,
+    _In_ ULONG                     Offset,
+    _In_ ULONG                     NumberPages,
+    _Out_ LONG                     *BatchStatus,
+    _Out_writes_(NumberPages) LONG *Results
+    )
+{
+    XENIFACE_GNTTAB_UNMAP_BATCH_IN In;
+    // One LONG for the overall batch status, followed by per-page results.
+    LONG OutBuffer[1 + XENIFACE_GNTTAB_BATCH_COUNT_MAX];
+    XENIFACE_GNTTAB_BATCH_OUT *Out = (PVOID)OutBuffer;
+    DWORD Status, OutSize;
+
+    if (NumberPages == 0 || NumberPages > XENIFACE_GNTTAB_BATCH_COUNT_MAX ||
+        BatchStatus == NULL || Results == NULL)
+        return ERROR_INVALID_PARAMETER;
+
+    In.Id = Id;
+    In.Offset = Offset;
+    In.NumberPages = NumberPages;
+    OutSize = (DWORD)FIELD_OFFSET(XENIFACE_GNTTAB_BATCH_OUT, Results[NumberPages]);
+    Status = XcGnttabControl(Xc, IOCTL_XENIFACE_GNTTAB_UNMAP_BATCH, &In, sizeof(In), Out, OutSize);
+
+    if (Status == ERROR_SUCCESS) {
+        *BatchStatus = Out->Status;
+        memcpy(Results, Out->Results, NumberPages * sizeof(LONG));
+    }
+    return Status;
+}
+
+DWORD
+XcGnttabDestroyMapping(
+    _In_ PXENCONTROL_CONTEXT Xc,
+    _In_ ULONGLONG           Id
+    )
+{
+    XENIFACE_GNTTAB_MAPPING_ID In;
+    In.Id = Id;
+    return XcGnttabControl(Xc, IOCTL_XENIFACE_GNTTAB_DESTROY_MAPPING, &In, sizeof(In), NULL, 0);
+}
+
+DWORD
+XcGnttabUnmapPages(
+    _In_ PXENCONTROL_CONTEXT Xc,
+    _In_ ULONGLONG           Id
+    )
+{
+    XENIFACE_GNTTAB_MAPPING_ID In;
+
+    if (Xc == NULL || Id == 0)
+        return ERROR_INVALID_PARAMETER;
+
+    In.Id = Id;
+    return XcGnttabControl(Xc, IOCTL_XENIFACE_GNTTAB_UNMAP_PAGES,
+                           &In, sizeof(In), NULL, 0);
+}
+
 DWORD
 XcStoreRead(
     _In_ PXENCONTROL_CONTEXT    Xc,

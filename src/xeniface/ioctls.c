@@ -266,7 +266,7 @@ XenIfaceIoctl(
         goto done;
 
     if (ControlCode >= IOCTL_XENIFACE_GNTTAB_PERMIT_FOREIGN_ACCESS &&
-        ControlCode <= IOCTL_XENIFACE_GNTTAB_UNMAP_FOREIGN_PAGES_V2) {
+        ControlCode <= IOCTL_XENIFACE_GNTTAB_UNMAP_PAGES) {
         AcquireMutex(&Fdo->GnttabLock);
         GnttabLocked = TRUE;
         status = STATUS_DEVICE_NOT_READY;
@@ -360,6 +360,32 @@ XenIfaceIoctl(
 
     case IOCTL_XENIFACE_GNTTAB_UNMAP_FOREIGN_PAGES_V2:
         status = IoctlGnttabUnmapForeignPages(Fdo, Buffer, InLen, OutLen, ControlCode);
+        break;
+
+    case IOCTL_XENIFACE_GNTTAB_CREATE_MAPPING:
+        status = IoctlGnttabCreateMapping(Fdo, Buffer, InLen, OutLen, Stack->FileObject, &Irp->IoStatus.Information);
+        break;
+
+    case IOCTL_XENIFACE_GNTTAB_MAP_BATCH:
+        status = IoctlGnttabMapBatch(Fdo, Buffer, InLen, OutLen, Stack->FileObject, &Irp->IoStatus.Information);
+        break;
+
+    case IOCTL_XENIFACE_GNTTAB_CREATE_USER_VIEW:
+        status = IoctlGnttabCreateUserView(Fdo, Buffer, InLen, OutLen, Stack->FileObject, &Irp->IoStatus.Information);
+        break;
+
+    case IOCTL_XENIFACE_GNTTAB_UNMAP_BATCH:
+        status = IoctlGnttabUnmapBatch(Fdo, Buffer, InLen, OutLen, Stack->FileObject, &Irp->IoStatus.Information);
+        break;
+
+    case IOCTL_XENIFACE_GNTTAB_DESTROY_MAPPING:
+        Irp->IoStatus.Information = 0;
+        status = IoctlGnttabDestroyMapping(Fdo, Buffer, InLen, OutLen, Stack->FileObject);
+        break;
+
+    case IOCTL_XENIFACE_GNTTAB_UNMAP_PAGES:
+        Irp->IoStatus.Information = 0;
+        status = IoctlGnttabUnmapPages(Fdo, Buffer, InLen, OutLen, Stack->FileObject);
         break;
 
         // suspend

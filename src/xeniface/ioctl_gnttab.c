@@ -38,6 +38,9 @@
 
 #define GNTTAB_MAX_PAGES    (MAXULONG / PAGE_SIZE)
 
+C_ASSERT(XENIFACE_GNTTAB_BATCH_COUNT_MAX == XENBUS_GNTTAB_MAP_BATCH_COUNT_MAX);
+C_ASSERT(XENIFACE_GNTTAB_MAPPING_COUNT_MAX == XENBUS_GNTTAB_MAP_COUNT_MAX);
+
 #ifndef XENIFACE_GNTTAB_CLEANUP_TIMEOUT_SECONDS
 #define XENIFACE_GNTTAB_CLEANUP_TIMEOUT_SECONDS 60
 #endif
@@ -435,6 +438,289 @@ GnttabCleanup(
         ASSERT(Fdo->GnttabContextCount == 0);
         ReleaseMutex(&Fdo->GnttabLock);
     }
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+_Ret_maybenull_
+static PXENIFACE_GNTTAB_CONTEXT
+GnttabFindMapping(
+    _In_ PXENIFACE_FDO        Fdo,
+    _In_ ULONGLONG            Id,
+    _In_opt_ PFILE_OBJECT     FileObject
+    )
+{
+    PLIST_ENTRY               Entry;
+    PXENIFACE_GNTTAB_CONTEXT  Context;
+
+    for (Entry = Fdo->MappingList.Flink; Entry != &Fdo->MappingList; Entry = Entry->Flink) {
+        Context = CONTAINING_RECORD(Entry, XENIFACE_GNTTAB_CONTEXT, Entry);
+        if (Context->Map.MappingId == Id && Context->FileObject == FileObject &&
+            Context->Process == PsGetCurrentProcess())
+            return Context;
+    }
+    return NULL;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+GnttabAllocateMappingContext(
+    _In_ PXENIFACE_FDO                            Fdo,
+    _In_ const XENIFACE_GNTTAB_CREATE_MAPPING_IN  *In,
+    _In_opt_ PFILE_OBJECT                         FileObject,
+    _Out_ PXENIFACE_GNTTAB_CONTEXT                *ContextOut
+    )
+{
+    PXENIFACE_GNTTAB_CONTEXT                      Context;
+
+    *ContextOut = NULL;
+    if (In->NumberPages == 0 || In->NumberPages > XENBUS_GNTTAB_MAP_COUNT_MAX ||
+        In->Reserved != 0 || Fdo->LastMappingId == MAXULONGLONG ||
+        (In->Flags & ~(XENIFACE_GNTTAB_READONLY | XENIFACE_GNTTAB_USE_NOTIFY_OFFSET |
+                       XENIFACE_GNTTAB_USE_NOTIFY_PORT)))
+        return STATUS_INVALID_PARAMETER;
+
+    if ((In->Flags & XENIFACE_GNTTAB_USE_NOTIFY_OFFSET) &&
+        (In->NotifyOffset >= In->NumberPages * PAGE_SIZE ||
+         (In->Flags & XENIFACE_GNTTAB_READONLY)))
+        return STATUS_INVALID_PARAMETER;
+
+    Context = GnttabAllocateContext(Fdo);
+    if (Context == NULL)
+        return STATUS_NO_MEMORY;
+
+    Context->Type = XENIFACE_GNTTAB_CONTEXT_MAP;
+    Context->FileObject = FileObject;
+    Context->RemoteDomain = In->RemoteDomain;
+    Context->NumberPages = In->NumberPages;
+    Context->Flags = In->Flags;
+    Context->NotifyOffset = In->NotifyOffset;
+    Context->NotifyPort = In->NotifyPort;
+    if (In->Flags & XENIFACE_GNTTAB_USE_NOTIFY_PORT) {
+        Context->Map.NotifyChannel = EvtchnReference(Fdo, In->NotifyPort, FileObject);
+        if (Context->Map.NotifyChannel == NULL) {
+            GnttabFreeContext(Fdo, Context);
+            return STATUS_NOT_FOUND;
+        }
+    }
+
+    // Enable notifications only when the request returns a valid mapping.
+    *ContextOut = Context;
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabCreateMapping(
+    _In_ PXENIFACE_FDO                 Fdo,
+    _Inout_ PVOID                      Buffer,
+    _In_ ULONG                         InLen,
+    _In_ ULONG                         OutLen,
+    _In_opt_ PFILE_OBJECT              FileObject,
+    _Out_ PULONG_PTR                   Info
+    )
+{
+    XENIFACE_GNTTAB_CREATE_MAPPING_IN  *Create = Buffer;
+    XENIFACE_GNTTAB_MAPPING_ID         *Out = Buffer;
+    PXENIFACE_GNTTAB_CONTEXT           Context;
+    NTSTATUS                           Status;
+
+    *Info = 0;
+    if (InLen != sizeof(*Create) || OutLen != sizeof(*Out))
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    Status = GnttabAllocateMappingContext(Fdo, Create, FileObject, &Context);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = GnttabCreateMap(Fdo, Context);
+    if (!NT_SUCCESS(Status)) {
+        GnttabFreeContext(Fdo, Context);
+        return Status;
+    }
+
+    Context->Map.MappingId = ++Fdo->LastMappingId;
+    Context->Map.NotifyOnCleanup = TRUE;
+    InsertTailList(&Fdo->MappingList, &Context->Entry);
+    Out->Id = Context->Map.MappingId;
+    *Info = sizeof(*Out);
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+GnttabProcessBatch(
+    _In_ PXENIFACE_FDO              Fdo,
+    _Inout_ PVOID                   Buffer,
+    _In_ ULONG                      InLen,
+    _In_ ULONG                      OutLen,
+    _In_opt_ PFILE_OBJECT           FileObject,
+    _Out_ PULONG_PTR                Info,
+    _In_ BOOLEAN                    MapPages
+    )
+{
+    XENIFACE_GNTTAB_MAP_BATCH_IN    *Map = Buffer;
+    XENIFACE_GNTTAB_UNMAP_BATCH_IN  *Unmap = Buffer;
+    XENIFACE_GNTTAB_BATCH_OUT       *Out = Buffer;
+    PXENIFACE_GNTTAB_CONTEXT        Context;
+    NTSTATUS                        Status;
+    NTSTATUS                        Results[XENBUS_GNTTAB_MAP_BATCH_COUNT_MAX];
+    ULONG                           Count, Offset, Size;
+    ULONGLONG                       Id;
+
+    *Info = 0;
+    if (InLen < sizeof(*Unmap))
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    Id = Unmap->Id;
+    Offset = Unmap->Offset;
+    Count = Unmap->NumberPages;
+    if (Count == 0 || Count > XENBUS_GNTTAB_MAP_BATCH_COUNT_MAX)
+        return STATUS_INVALID_PARAMETER;
+
+    Size = (ULONG)FIELD_OFFSET(XENIFACE_GNTTAB_BATCH_OUT, Results[Count]);
+    if (OutLen != Size || InLen != (MapPages ?
+        (ULONG)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_BATCH_IN, References[Count]) : sizeof(*Unmap)))
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    Context = GnttabFindMapping(Fdo, Id, FileObject);
+    if (Context == NULL)
+        return STATUS_NOT_FOUND;
+
+    if (Offset >= Context->NumberPages || Count > Context->NumberPages - Offset)
+        return STATUS_INVALID_PARAMETER;
+
+    RtlZeroMemory(Results, Count * sizeof(Results[0]));
+    if (MapPages) {
+        Status = XENBUS_GNTTAB(MapForeignPages, &Fdo->GnttabInterface,
+                               Context->Map.Mapping, Offset, Count, Map->References, Results);
+    } else {
+        GnttabUnmapView(Context);
+        Status = XENBUS_GNTTAB(UnmapForeignPages, &Fdo->GnttabInterface,
+                               Context->Map.Mapping, Offset, Count, Results);
+    }
+
+    Out->Status = Status;
+    RtlCopyMemory(Out->Results, Results, Count * sizeof(Results[0]));
+    *Info = Size;
+    // Potential page errors are in Results.
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabMapBatch(
+    _In_ PXENIFACE_FDO     Fdo,
+    _Inout_ PVOID          Buffer,
+    _In_ ULONG             InLen,
+    _In_ ULONG             OutLen,
+    _In_opt_ PFILE_OBJECT  FileObject,
+    _Out_ PULONG_PTR       Info
+    )
+{
+    return GnttabProcessBatch(Fdo, Buffer, InLen, OutLen, FileObject, Info, TRUE);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabCreateUserView(
+    _In_ PXENIFACE_FDO                    Fdo,
+    _Inout_ PVOID                         Buffer,
+    _In_ ULONG                            InLen,
+    _In_ ULONG                            OutLen,
+    _In_opt_ PFILE_OBJECT                 FileObject,
+    _Out_ PULONG_PTR                      Info
+    )
+{
+    XENIFACE_GNTTAB_MAPPING_ID            *In = Buffer;
+    XENIFACE_GNTTAB_CREATE_USER_VIEW_OUT  *Out = Buffer;
+    PXENIFACE_GNTTAB_CONTEXT              Context;
+    NTSTATUS                              Status;
+
+    *Info = 0;
+    if (InLen != sizeof(*In) || OutLen != sizeof(*Out))
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    Context = GnttabFindMapping(Fdo, In->Id, FileObject);
+    if (Context == NULL)
+        return STATUS_NOT_FOUND;
+
+    Status = GnttabCreateUserView(Fdo, Context);
+    if (NT_SUCCESS(Status)) {
+        Out->Address = (ULONGLONG)Context->UserVa;
+        *Info = sizeof(*Out);
+    }
+
+    return Status;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabUnmapBatch(
+    _In_ PXENIFACE_FDO     Fdo,
+    _Inout_ PVOID          Buffer,
+    _In_ ULONG             InLen,
+    _In_ ULONG             OutLen,
+    _In_opt_ PFILE_OBJECT  FileObject,
+    _Out_ PULONG_PTR       Info
+    )
+{
+    return GnttabProcessBatch(Fdo, Buffer, InLen, OutLen, FileObject, Info, FALSE);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabDestroyMapping(
+    _In_ PXENIFACE_FDO          Fdo,
+    _In_ PVOID                  Buffer,
+    _In_ ULONG                  InLen,
+    _In_ ULONG                  OutLen,
+    _In_opt_ PFILE_OBJECT       FileObject
+    )
+{
+    XENIFACE_GNTTAB_MAPPING_ID  *In = Buffer;
+    PXENIFACE_GNTTAB_CONTEXT    Context;
+    NTSTATUS                    Status;
+
+    if (InLen != sizeof(*In) || OutLen != 0)
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    Context = GnttabFindMapping(Fdo, In->Id, FileObject);
+    if (Context == NULL)
+        return STATUS_NOT_FOUND;
+
+    Status = XENBUS_GNTTAB(DestroyMapping, &Fdo->GnttabInterface, Context->Map.Mapping);
+    if (NT_SUCCESS(Status)) {
+        Context->Map.Mapping = NULL;
+        RemoveEntryList(&Context->Entry);
+        GnttabFinishMapCleanup(Fdo, Context);
+    }
+
+    return Status;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabUnmapPages(
+    _In_ PXENIFACE_FDO          Fdo,
+    _In_ PVOID                  Buffer,
+    _In_ ULONG                  InLen,
+    _In_ ULONG                  OutLen,
+    _In_opt_ PFILE_OBJECT       FileObject
+    )
+{
+    XENIFACE_GNTTAB_MAPPING_ID  *In = Buffer;
+    PXENIFACE_GNTTAB_CONTEXT    Context;
+
+    if (InLen != sizeof(*In) || OutLen != 0)
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    Context = GnttabFindMapping(Fdo, In->Id, FileObject);
+    if (Context == NULL)
+        return STATUS_NOT_FOUND;
+
+    RemoveEntryList(&Context->Entry);
+    GnttabReleaseMap(Fdo, Context);
+    return STATUS_SUCCESS;
 }
 
 // Complete a canceled gnttab IRP, cleanup associated grant/map.

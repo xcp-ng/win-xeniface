@@ -237,7 +237,7 @@ typedef struct _XENIFACE_EVTCHN_UNMASK_IN {
     ULONG LocalPort; /*!< Local port number that is assigned to the event channel */
 } XENIFACE_EVTCHN_UNMASK_IN, *PXENIFACE_EVTCHN_UNMASK_IN;
 
-/*! \brief Bitmask of XenStore key permissions */
+/*! \brief Bitmask of grant and foreign page mapping flags */
 typedef enum _XENIFACE_GNTTAB_PAGE_FLAGS {
     XENIFACE_GNTTAB_READONLY          = 1 << 0, /*!< If set, the granted/mapped pages are read-only */
     XENIFACE_GNTTAB_USE_NOTIFY_OFFSET = 1 << 1, /*!< If set, the NotifyOffset member of the grant/map IOCTL input is used */
@@ -413,6 +413,164 @@ typedef struct _XENIFACE_GNTTAB_UNMAP_FOREIGN_PAGES_IN {
 typedef struct _XENIFACE_GNTTAB_UNMAP_FOREIGN_PAGES_IN_V2 {
     PVOID Address; /*!< User-mode address of the shared memory region */
 } XENIFACE_GNTTAB_UNMAP_FOREIGN_PAGES_IN_V2, *PXENIFACE_GNTTAB_UNMAP_FOREIGN_PAGES_IN_V2;
+
+/*! \brief Maximum number of pages in a single map request or batch */
+#define XENIFACE_GNTTAB_BATCH_COUNT_MAX 256
+
+/*! \brief Maximum number of pages in a mapping */
+#define XENIFACE_GNTTAB_MAPPING_COUNT_MAX 0xFFFFF
+
+/*! \brief Create an empty mapping for foreign pages
+
+    Populate the mapping with IOCTL_XENIFACE_GNTTAB_MAP_BATCH, then obtain
+    a user-mode view with IOCTL_XENIFACE_GNTTAB_CREATE_USER_VIEW. The remote
+    domain, access flags and cleanup notifications are fixed for the lifetime
+    of the mapping. A notify byte requires a writable mapping and is cleared
+    before its view is removed. The event channel must belong to the same open
+    handle and is retained until mapping release. Its notification is sent only
+    after all pages are unmapped and the mapping is destroyed.
+
+    The batched mapping IOCTLs use METHOD_BUFFERED and complete synchronously.
+    Mapping IDs belong to the creating process and open file handle. Closing
+    the handle releases its mappings, the driver retries failed cleanup.
+
+    Input: XENIFACE_GNTTAB_CREATE_MAPPING_IN
+
+    Output: XENIFACE_GNTTAB_MAPPING_ID
+*/
+#define IOCTL_XENIFACE_GNTTAB_CREATE_MAPPING \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x828, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/*! \brief Map a batch of foreign pages into an existing mapping
+
+    Batches may be mapped in any order at the requested page offset. A batch
+    overlapping any mapped page fails with STATUS_DEVICE_BUSY. Successful
+    pages remain mapped after a partial failure. To retry failed pages, submit
+    new batches covering only their unmapped slots.
+
+    The IOCTL succeeds when its output is delivered, even if mapping failed.
+    Status contains batch processing errors, Results contains per-page
+    hypervisor errors.
+
+    Input: XENIFACE_GNTTAB_MAP_BATCH_IN
+
+    Output: XENIFACE_GNTTAB_BATCH_OUT
+*/
+#define IOCTL_XENIFACE_GNTTAB_MAP_BATCH \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x829, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/*! \brief Create a user-mode view of a fully populated mapping
+
+    Returns STATUS_DEVICE_NOT_READY if any page is unmapped. Repeated calls
+    reuse the existing view. After a batch unmap removes the view, another view
+    can be created only after all pages are mapped again.
+
+    Stop all accesses to the view before unmapping, releasing the mapping,
+    or closing its owning file handle.
+
+    Input: XENIFACE_GNTTAB_MAPPING_ID
+
+    Output: XENIFACE_GNTTAB_CREATE_USER_VIEW_OUT
+*/
+#define IOCTL_XENIFACE_GNTTAB_CREATE_USER_VIEW \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/*! \brief Unmap a batch of foreign pages from an existing mapping
+
+    Stop all accesses to the user-mode view before calling. A valid unmap
+    removes the entire view before attempting any grant unmaps, even if some
+    pages fail to unmap. Empty slots succeed, so the entire batch can safely
+    be retried after a partial failure. The mapping and ID remain valid.
+
+    The IOCTL succeeds when its output is delivered, even if the batch failed.
+    Status contains batch processing errors, Results contains per-page
+    hypervisor errors.
+
+    Input: XENIFACE_GNTTAB_UNMAP_BATCH_IN
+
+    Output: XENIFACE_GNTTAB_BATCH_OUT
+*/
+#define IOCTL_XENIFACE_GNTTAB_UNMAP_BATCH \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/*! \brief Destroy an empty mapping and invalidate its ID
+
+    All pages must be unmapped. A successful call frees the mapping
+    and sends any configured port notification.
+
+    Input: XENIFACE_GNTTAB_MAPPING_ID
+
+    Output: None
+*/
+#define IOCTL_XENIFACE_GNTTAB_DESTROY_MAPPING \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82C, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/*! \brief Unmap all foreign pages and destroy the mapping
+
+    Stop all accesses to the user-mode view before calling. Removes the view
+    and invalidates the ID before returning success. The driver takes ownership
+    of failed unmaps or mapping destruction and retries them during cleanup.
+    Accepts empty, partially populated and fully populated mappings of any size.
+    Success acknowledges release; it does not guarantee that all foreign grant
+    handles are already unmapped. A configured port notification follows actual
+    destruction of this mapping only, not cleanup of other mappings.
+
+    Input: XENIFACE_GNTTAB_MAPPING_ID
+
+    Output: None
+*/
+#define IOCTL_XENIFACE_GNTTAB_UNMAP_PAGES \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82F, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+/*! \brief Input for IOCTL_XENIFACE_GNTTAB_CREATE_MAPPING */
+typedef struct _XENIFACE_GNTTAB_CREATE_MAPPING_IN {
+    ULONG NumberPages;  /*!< Number of pages, from 1 to XENIFACE_GNTTAB_MAPPING_COUNT_MAX */
+    USHORT RemoteDomain; /*!< Remote domain granting access to the pages */
+    USHORT Reserved;     /*!< Must be zero */
+    ULONG Flags;         /*!< XENIFACE_GNTTAB_READONLY and XENIFACE_GNTTAB_USE_NOTIFY_* */
+    ULONG NotifyOffset;  /*!< Byte to clear before removing the view, if enabled */
+    ULONG NotifyPort;    /*!< Local event channel port to notify after release, if enabled */
+} XENIFACE_GNTTAB_CREATE_MAPPING_IN;
+
+/*! \brief Output for IOCTL_XENIFACE_GNTTAB_CREATE_MAPPING and input for
+           IOCTL_XENIFACE_GNTTAB_CREATE_USER_VIEW,
+           IOCTL_XENIFACE_GNTTAB_DESTROY_MAPPING, and IOCTL_XENIFACE_GNTTAB_UNMAP_PAGES
+*/
+typedef struct _XENIFACE_GNTTAB_MAPPING_ID {
+    ULONGLONG Id; /*!< Opaque mapping ID; zero is invalid */
+} XENIFACE_GNTTAB_MAPPING_ID;
+
+/*! \brief Input for IOCTL_XENIFACE_GNTTAB_MAP_BATCH
+    Buffer size: FIELD_OFFSET(XENIFACE_GNTTAB_MAP_BATCH_IN, References[NumberPages]) bytes
+*/
+typedef struct _XENIFACE_GNTTAB_MAP_BATCH_IN {
+    ULONGLONG Id;                    /*!< Mapping ID returned by a create or map request */
+    ULONG Offset;                    /*!< Starting page index in the mapping */
+    ULONG NumberPages;               /*!< Number of pages, from 1 to XENIFACE_GNTTAB_BATCH_COUNT_MAX */
+    ULONG References[ANYSIZE_ARRAY]; /*!< Xen grant references in page order */
+} XENIFACE_GNTTAB_MAP_BATCH_IN;
+
+/*! \brief Input for IOCTL_XENIFACE_GNTTAB_UNMAP_BATCH */
+typedef struct _XENIFACE_GNTTAB_UNMAP_BATCH_IN {
+    ULONGLONG Id;      /*!< Mapping ID returned by a create or map request */
+    ULONG Offset;      /*!< Starting page index in the mapping */
+    ULONG NumberPages; /*!< Number of pages, from 1 to XENIFACE_GNTTAB_BATCH_COUNT_MAX */
+} XENIFACE_GNTTAB_UNMAP_BATCH_IN;
+
+/*! \brief Output for IOCTL_XENIFACE_GNTTAB_MAP_BATCH and IOCTL_XENIFACE_GNTTAB_UNMAP_BATCH
+
+    Buffer size: FIELD_OFFSET(XENIFACE_GNTTAB_BATCH_OUT, Results[NumberPages]) bytes.
+    Status and Results contain  NTSTATUS values.
+*/
+typedef struct _XENIFACE_GNTTAB_BATCH_OUT {
+    LONG Status;                 /*!< Overall batch status, including batch processing errors */
+    LONG Results[ANYSIZE_ARRAY]; /*!< Page-level hypercall results; STATUS_SUCCESS if no hypercall runs */
+} XENIFACE_GNTTAB_BATCH_OUT;
+
+/*! \brief Output for IOCTL_XENIFACE_GNTTAB_CREATE_USER_VIEW */
+typedef struct _XENIFACE_GNTTAB_CREATE_USER_VIEW_OUT {
+    ULONGLONG Address; /*!< User-mode address */
+} XENIFACE_GNTTAB_CREATE_USER_VIEW_OUT;
 
 /*! \brief Gets the current suspend count.
 

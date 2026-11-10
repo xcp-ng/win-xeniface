@@ -263,6 +263,150 @@ XcGnttabUnmapForeignPages(
     _In_ PVOID                  Address
     );
 
+/*! \brief Create an empty mapping for foreign memory pages
+    \param Xc Xencontrol handle returned by XcOpen()
+    \param RemoteDomain ID of a remote domain that has granted access to the pages
+    \param NumberPages Number of 4k pages in the mapping, from 1 to XENIFACE_GNTTAB_MAPPING_COUNT_MAX
+    \param NotifyOffset Offset of a byte in the mapped region that will be set to 0 when the view is removed, if enabled
+    \param NotifyPort Local port number of an open event channel that will be notified after mapping destruction, if enabled
+    \param Flags Map and notification options
+    \param Id Opaque mapping ID
+    \return Win32 error code
+
+    The batched mapping functions complete synchronously. Mapping IDs are scoped
+    to \a Xc and its creating process. Populate the mapping with XcGnttabMapBatch(),
+    then obtain a user-mode view with XcGnttabCreateUserView(). The caller must
+    stop all memory accesses before releasing the entire mapping with
+    XcGnttabUnmapPages(). Closing \a Xc also releases every remaining mapping
+    through the driver's cleanup/retry path.
+
+    The notification byte is cleared when a view is removed, and the retained
+    event channel is notified after the mapping is destroyed.
+*/
+XENCONTROL_API
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabCreateMapping(
+    _In_ PXENCONTROL_CONTEXT        Xc,
+    _In_ USHORT                     RemoteDomain,
+    _In_ ULONG                      NumberPages,
+    _In_ ULONG                      NotifyOffset,
+    _In_ ULONG                      NotifyPort,
+    _In_ XENIFACE_GNTTAB_PAGE_FLAGS Flags,
+    _Out_ ULONGLONG                 *Id
+    );
+
+/*! \brief Map a batch of foreign pages into an existing mapping
+    \param Xc Xencontrol handle returned by XcOpen()
+    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \param Offset Starting page index in the mapping
+    \param NumberPages Number of 4k pages to map, from 1 to XENIFACE_GNTTAB_BATCH_COUNT_MAX
+    \param References An array of Xen grant numbers for every page in the batch
+    \param BatchStatus NTSTATUS value for batch processing
+    \param Results An array of page-level hypercall NTSTATUS values for every page in the batch
+    \return Win32 error code
+
+    On ERROR_SUCCESS, \a BatchStatus and \a Results contain NTSTATUS values,
+    including partial failures. Map only failed slots when retrying a map.
+*/
+XENCONTROL_API
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabMapBatch(
+    _In_ PXENCONTROL_CONTEXT             Xc,
+    _In_ ULONGLONG                       Id,
+    _In_ ULONG                           Offset,
+    _In_ ULONG                           NumberPages,
+    _In_reads_(NumberPages) const ULONG  *References,
+    _Out_ LONG                           *BatchStatus,
+    _Out_writes_(NumberPages) LONG       *Results
+    );
+
+/*! \brief Create a user-mode view of a fully populated mapping
+    \param Xc Xencontrol handle returned by XcOpen()
+    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \param Address Local user mode address of the mapped memory region
+    \return Win32 error code
+
+    Every page must be mapped before creating a view. Repeated calls return the
+    existing view. A batch unmap removes the view; it can be recreated after
+    every page has been mapped again. Stop all accesses before unmap or release.
+*/
+XENCONTROL_API
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabCreateUserView(
+    _In_ PXENCONTROL_CONTEXT Xc,
+    _In_ ULONGLONG           Id,
+    _Outptr_ PVOID           *Address
+    );
+
+/*! \brief Unmap a batch of foreign pages from an existing mapping
+    \param Xc Xencontrol handle returned by XcOpen()
+    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \param Offset Starting page index in the mapping
+    \param NumberPages Number of 4k pages to unmap, from 1 to XENIFACE_GNTTAB_BATCH_COUNT_MAX
+    \param BatchStatus NTSTATUS value for batch processing
+    \param Results An array of page-level hypercall NTSTATUS values for every page in the batch
+    \return Win32 error code
+
+    Make one attempt to unmap \a NumberPages slots starting at the page \a Offset.
+    Stop all memory accesses first. Every valid unmap removes the whole user view
+    before attempting to unmap pages, including when the batch later fails.
+    \a BatchStatus and \a Results contain NTSTATUS values only on ERROR_SUCCESS.
+    Empty slots succeed, so callers may retry the original range after a partial
+    failure. Failed pages remain mapped and the caller owns retry policy.
+
+    This call does not destroy the mapping. Use XcGnttabDestroyMapping() after all
+    pages are unmapped, or XcGnttabUnmapPages() or XcClose() to hand remaining
+    cleanup and retries to the driver.
+*/
+XENCONTROL_API
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabUnmapBatch(
+    _In_ PXENCONTROL_CONTEXT        Xc,
+    _In_ ULONGLONG                  Id,
+    _In_ ULONG                      Offset,
+    _In_ ULONG                      NumberPages,
+    _Out_ LONG                      *BatchStatus,
+    _Out_writes_(NumberPages) LONG  *Results
+    );
+
+/*! \brief Destroy an empty mapping and invalidate its ID
+    \param Xc Xencontrol handle returned by XcOpen()
+    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \return Win32 error code
+
+    All pages must be unmapped. A successful call frees the mapping and sends
+    any configured event channel notification.
+*/
+XENCONTROL_API
+DWORD
+XcGnttabDestroyMapping(
+    _In_ PXENCONTROL_CONTEXT Xc,
+    _In_ ULONGLONG           Id
+    );
+
+/*! \brief Unmap all foreign pages and destroy the mapping
+    \param Xc Xencontrol handle returned by XcOpen()
+    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \return Win32 error code
+
+    Stop all memory accesses before calling. On ERROR_SUCCESS the address and ID
+    are invalid, and the driver owns any remaining grant cleanup/retries.
+    Accepts empty, partially populated and fully populated mappings of any size.
+    Success acknowledges release, not completion of all Xen grant unmaps.
+    The configured port notification follows actual destruction of this mapping;
+    it does not wait for cleanup of other mappings.
+*/
+XENCONTROL_API
+DWORD
+XcGnttabUnmapPages(
+    _In_ PXENCONTROL_CONTEXT Xc,
+    _In_ ULONGLONG           Id
+    );
+
 /*! \brief Read a XenStore key
     \param Xc Xencontrol handle returned by XcOpen()
     \param Path Path to the key

@@ -377,6 +377,71 @@ GnttabFreeMap(
     );
 
 _IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabCreateMapping(
+    _In_ PXENIFACE_FDO                 Fdo,
+    _Inout_ PVOID                      Buffer,
+    _In_ ULONG                         InLen,
+    _In_ ULONG                         OutLen,
+    _In_opt_ PFILE_OBJECT              FileObject,
+    _Out_ PULONG_PTR                   Info
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabMapBatch(
+    _In_ PXENIFACE_FDO     Fdo,
+    _Inout_ PVOID          Buffer,
+    _In_ ULONG             InLen,
+    _In_ ULONG             OutLen,
+    _In_opt_ PFILE_OBJECT  FileObject,
+    _Out_ PULONG_PTR       Info
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabCreateUserView(
+    _In_ PXENIFACE_FDO                    Fdo,
+    _Inout_ PVOID                         Buffer,
+    _In_ ULONG                            InLen,
+    _In_ ULONG                            OutLen,
+    _In_opt_ PFILE_OBJECT                 FileObject,
+    _Out_ PULONG_PTR                      Info
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabUnmapBatch(
+    _In_ PXENIFACE_FDO     Fdo,
+    _Inout_ PVOID          Buffer,
+    _In_ ULONG             InLen,
+    _In_ ULONG             OutLen,
+    _In_opt_ PFILE_OBJECT  FileObject,
+    _Out_ PULONG_PTR       Info
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabDestroyMapping(
+    _In_ PXENIFACE_FDO          Fdo,
+    _In_ PVOID                  Buffer,
+    _In_ ULONG                  InLen,
+    _In_ ULONG                  OutLen,
+    _In_opt_ PFILE_OBJECT       FileObject
+    );
+
+// Release the mapping, retaining failed cleanup for retry.
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabUnmapPages(
+    _In_ PXENIFACE_FDO          Fdo,
+    _In_ PVOID                  Buffer,
+    _In_ ULONG                  InLen,
+    _In_ ULONG                  OutLen,
+    _In_opt_ PFILE_OBJECT       FileObject
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
 VOID
 GnttabCleanup(
     _In_ PXENIFACE_FDO        Fdo,
