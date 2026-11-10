@@ -151,7 +151,7 @@ fail1:
 }
 
 // Cleanup store watches and event channels, called on file object close.
-_IRQL_requires_(PASSIVE_LEVEL) // EvtchnFree calls KeFlushQueuedDpcs
+_IRQL_requires_(PASSIVE_LEVEL) // EvtchnDereference calls KeFlushQueuedDpcs
 VOID
 XenIfaceCleanup(
     _In_ PXENIFACE_FDO          Fdo,
@@ -207,7 +207,7 @@ XenIfaceCleanup(
 
         Trace("Evtchn context %p\n", EvtchnContext);
         RemoveEntryList(&EvtchnContext->Entry);
-        // EvtchnFree requires PASSIVE_LEVEL and we're inside a lock
+        // EvtchnDereference requires PASSIVE_LEVEL and we're inside a lock
         InsertTailList(&ToFree, &EvtchnContext->Entry);
     }
     KeReleaseSpinLock(&Fdo->EvtchnLock, Irql);
@@ -218,7 +218,7 @@ XenIfaceCleanup(
         Node = Node->Flink;
 
         RemoveEntryList(&EvtchnContext->Entry);
-        EvtchnFree(Fdo, EvtchnContext);
+        EvtchnDereference(Fdo, EvtchnContext);
     }
      
     // suspend events

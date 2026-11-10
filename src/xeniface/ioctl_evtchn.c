@@ -94,7 +94,7 @@ EvtchnInterruptHandler(
 
 _IRQL_requires_(PASSIVE_LEVEL) // needed for KeFlushQueuedDpcs
 VOID
-EvtchnFree(
+EvtchnDereference(
     _In_ PXENIFACE_FDO                  Fdo,
     _Inout_ PXENIFACE_EVTCHN_CONTEXT    Context
     )
@@ -102,6 +102,10 @@ EvtchnFree(
     PXENBUS_EVTCHN_CHANNEL              Channel;
 
     ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    ASSERT(Context->References > 0);
+    // Destroy the channel only after all references are gone.
+    if (InterlockedDecrement(&Context->References) != 0)
+        return;
 
     Trace("Context %p, LocalPort %d, FO %p\n",
                        Context, Context->LocalPort, Context->FileObject);
@@ -186,6 +190,7 @@ IoctlEvtchnBindUnbound(
 
     Context->FileObject = FileObject;
     Context->Fdo = Fdo;
+    Context->References = 1;
 
     Trace("> RemoteDomain %d, Mask %d, FO %p\n",
                        In->RemoteDomain, In->Mask, FileObject);
@@ -281,6 +286,7 @@ IoctlEvtchnBindInterdomain(
 
     Context->FileObject = FileObject;
     Context->Fdo = Fdo;
+    Context->References = 1;
 
     Trace("> RemoteDomain %d, RemotePort %lu, Mask %d, FO %p\n",
                        In->RemoteDomain, In->RemotePort, In->Mask, FileObject);
@@ -379,7 +385,7 @@ IoctlEvtchnClose(
 
     RemoveEntryList(&Context->Entry);
     KeReleaseSpinLock(&Fdo->EvtchnLock, Irql);
-    EvtchnFree(Fdo, Context);
+    EvtchnDereference(Fdo, Context);
 
     return STATUS_SUCCESS;
 
@@ -390,6 +396,56 @@ fail2:
 fail1:
     Error("Fail1 (%08x)\n", status);
     return status;
+}
+
+// Retain the channel and its DPC/event independently of the owning file.
+// The caller releases its reference with EvtchnDereference at PASSIVE_LEVEL.
+_Requires_lock_not_held_(Fdo->EvtchnLock)
+_IRQL_requires_max_(DISPATCH_LEVEL)
+_Ret_maybenull_
+PXENIFACE_EVTCHN_CONTEXT
+EvtchnReference(
+    _In_ PXENIFACE_FDO       Fdo,
+    _In_ ULONG               LocalPort,
+    _In_opt_ PFILE_OBJECT    FileObject
+    )
+{
+    PXENIFACE_EVTCHN_CONTEXT Context;
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&Fdo->EvtchnLock, &Irql);
+    Context = EvtchnFindChannel(Fdo, LocalPort, FileObject);
+    if (Context != NULL)
+        InterlockedIncrement(&Context->References);
+    KeReleaseSpinLock(&Fdo->EvtchnLock, Irql);
+    return Context;
+}
+
+// The caller must hold a reference.
+// ActiveOnly also requires the original context to remain registered.
+_Requires_lock_not_held_(Fdo->EvtchnLock)
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS
+EvtchnSend(
+    _In_ PXENIFACE_FDO             Fdo,
+    _In_ PXENIFACE_EVTCHN_CONTEXT  Context,
+    _In_ BOOLEAN                   ActiveOnly
+    )
+{
+    NTSTATUS Status = STATUS_NOT_FOUND;
+    KIRQL Irql;
+
+    ASSERT(Context->References > 0);
+    ASSERT(Context->Channel != NULL);
+    // Keep the registration check and send atomic with close. The spin lock
+    // also raises IRQL to exclude suspend while Xenbus accesses the channel.
+    KeAcquireSpinLock(&Fdo->EvtchnLock, &Irql);
+    if (!ActiveOnly || EvtchnFindChannel(Fdo, Context->LocalPort, NULL) == Context) {
+        XENBUS_EVTCHN(Send, &Fdo->EvtchnInterface, Context->Channel);
+        Status = STATUS_SUCCESS;
+    }
+    KeReleaseSpinLock(&Fdo->EvtchnLock, Irql);
+    return Status;
 }
 
 _Requires_lock_not_held_(Fdo->EvtchnLock)

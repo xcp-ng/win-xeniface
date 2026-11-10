@@ -49,6 +49,7 @@ typedef struct _XENIFACE_EVTCHN_CONTEXT {
     LIST_ENTRY             Entry;
     PXENBUS_EVTCHN_CHANNEL Channel;
     ULONG                  LocalPort;
+    LONG                   References; // channel is kept alive until this reaches zero
     PKEVENT                Event;
     PXENIFACE_FDO          Fdo;
     KDPC                   Dpc;
@@ -252,6 +253,25 @@ EvtchnNotify(
     _In_opt_ PFILE_OBJECT   FileObject
     );
 
+_Requires_lock_not_held_(Fdo->EvtchnLock)
+_IRQL_requires_max_(DISPATCH_LEVEL)
+_Ret_maybenull_
+PXENIFACE_EVTCHN_CONTEXT
+EvtchnReference(
+    _In_ PXENIFACE_FDO      Fdo,
+    _In_ ULONG              LocalPort,
+    _In_opt_ PFILE_OBJECT   FileObject
+    );
+
+_Requires_lock_not_held_(Fdo->EvtchnLock)
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS
+EvtchnSend(
+    _In_ PXENIFACE_FDO             Fdo,
+    _In_ PXENIFACE_EVTCHN_CONTEXT  Context,
+    _In_ BOOLEAN                   ActiveOnly
+    );
+
 _Function_class_(KDEFERRED_ROUTINE)
 _IRQL_requires_(DISPATCH_LEVEL)
 _IRQL_requires_same_
@@ -265,7 +285,7 @@ EvtchnNotificationDpc(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID
-EvtchnFree(
+EvtchnDereference(
     _In_ PXENIFACE_FDO                  Fdo,
     _Inout_ PXENIFACE_EVTCHN_CONTEXT    Context
     );
