@@ -717,7 +717,8 @@ IoctlGnttabMapForeignPages(
     }
 
     if ((In->Flags & XENIFACE_GNTTAB_USE_NOTIFY_OFFSET) &&
-        (In->NotifyOffset >= In->NumberPages * PAGE_SIZE)) {
+        (In->NotifyOffset >= In->NumberPages * PAGE_SIZE ||
+         (In->Flags & XENIFACE_GNTTAB_READONLY))) {
         goto fail7;
     }
 
@@ -771,7 +772,8 @@ IoctlGnttabMapForeignPages(
                                                        MmCached,
                                                        NULL,
                                                        FALSE,
-                                                       NormalPagePriority);
+                                                       NormalPagePriority |
+                                                       ((Context->Flags & XENIFACE_GNTTAB_READONLY) ? MdlMappingNoWrite : 0));
     } except (EXCEPTION_EXECUTE_HANDLER) {
         status = GetExceptionCode();
         goto fail12;
