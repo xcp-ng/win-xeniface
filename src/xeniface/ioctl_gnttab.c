@@ -38,6 +38,405 @@
 
 #define GNTTAB_MAX_PAGES    (MAXULONG / PAGE_SIZE)
 
+#ifndef XENIFACE_GNTTAB_CLEANUP_TIMEOUT_SECONDS
+#define XENIFACE_GNTTAB_CLEANUP_TIMEOUT_SECONDS 60
+#endif
+
+C_ASSERT(XENIFACE_GNTTAB_CLEANUP_TIMEOUT_SECONDS > 0);
+C_ASSERT(XENIFACE_GNTTAB_CLEANUP_TIMEOUT_SECONDS <= MAXULONG);
+
+#define GNTTAB_CLEANUP_TIMEOUT ((ULONGLONG)XENIFACE_GNTTAB_CLEANUP_TIMEOUT_SECONDS * 10000000)
+
+_IRQL_requires_(PASSIVE_LEVEL)
+_Ret_maybenull_
+PXENIFACE_GNTTAB_CONTEXT
+GnttabAllocateContext(
+    _In_ PXENIFACE_FDO        Fdo
+    )
+{
+    PXENIFACE_GNTTAB_CONTEXT  Context;
+
+    Context = __AllocatePoolWithTag(NonPagedPool, sizeof(*Context), XENIFACE_POOL_TAG);
+    if (Context != NULL) {
+        Context->Process = PsGetCurrentProcess();
+        ObReferenceObject(Context->Process);
+        Fdo->GnttabContextCount++;
+        KeClearEvent(&Fdo->GnttabContextsEmpty);
+    }
+
+    return Context;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+GnttabFreeContext(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    )
+{
+    switch (Context->Type) {
+    case XENIFACE_GNTTAB_CONTEXT_GRANT:
+        break;
+
+    case XENIFACE_GNTTAB_CONTEXT_MAP:
+        ASSERT(Context->Map.Mapping == NULL);
+        if (Context->Map.NotifyChannel != NULL)
+            EvtchnDereference(Fdo, Context->Map.NotifyChannel);
+        break;
+
+    default:
+        ASSERT(FALSE);
+        break;
+    }
+
+    if (Context->CancelWorkItem != NULL)
+        IoFreeWorkItem(Context->CancelWorkItem);
+
+    ObDereferenceObject(Context->Process);
+    RtlZeroMemory(Context, sizeof(*Context));
+    __FreePoolWithTag(Context, XENIFACE_POOL_TAG);
+
+    ASSERT(Fdo->GnttabContextCount != 0);
+    if (--Fdo->GnttabContextCount == 0)
+        KeSetEvent(&Fdo->GnttabContextsEmpty, IO_NO_INCREMENT, FALSE);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+GnttabCreateMap(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    )
+{
+    return XENBUS_GNTTAB(CreateMapping, &Fdo->GnttabInterface,
+                         Context->RemoteDomain, Context->NumberPages,
+                         (Context->Flags & XENIFACE_GNTTAB_READONLY) != 0,
+                         &Context->Map.Mapping);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+GnttabMapBatch(
+    _In_ PXENIFACE_FDO                       Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT         Context,
+    _In_reads_(Context->NumberPages) PULONG  References
+    )
+{
+    NTSTATUS                                 Results[XENBUS_GNTTAB_MAP_BATCH_COUNT_MAX];
+    ULONG                                    Offset;
+    ULONG                                    Count;
+    NTSTATUS                                 Status;
+
+    Status = GnttabCreateMap(Fdo, Context);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    for (Offset = 0; Offset < Context->NumberPages; Offset += Count) {
+        Count = min(Context->NumberPages - Offset, XENBUS_GNTTAB_MAP_BATCH_COUNT_MAX);
+        Status = XENBUS_GNTTAB(MapForeignPages, &Fdo->GnttabInterface,
+                               Context->Map.Mapping, Offset, Count, &References[Offset], Results);
+        if (!NT_SUCCESS(Status))
+            return Status; // ReleaseMap owns rollback, including this partial batch
+    }
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+GnttabCreateUserView(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    )
+{
+    PHYSICAL_ADDRESS                  Address;
+    NTSTATUS                          Status;
+
+    Status = XENBUS_GNTTAB(GetMappingAddress, &Fdo->GnttabInterface,
+                           Context->Map.Mapping, &Address);
+    if (!NT_SUCCESS(Status) || Context->UserVa != NULL)
+        return Status;
+
+    Context->KernelVa = MmMapIoSpace(Address, Context->NumberPages * PAGE_SIZE, MmCached);
+    if (Context->KernelVa == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    Context->Mdl = IoAllocateMdl(Context->KernelVa, Context->NumberPages * PAGE_SIZE, FALSE, FALSE, NULL);
+    if (Context->Mdl == NULL) {
+        Status = STATUS_NO_MEMORY;
+        goto fail;
+    }
+
+    MmBuildMdlForNonPagedPool(Context->Mdl);
+
+#pragma prefast(suppress:6320)
+    try {
+        Context->UserVa = MmMapLockedPagesSpecifyCache(Context->Mdl, UserMode,
+                                                       MmCached, NULL, FALSE,
+                                                       NormalPagePriority |
+                                                       ((Context->Flags & XENIFACE_GNTTAB_READONLY) ? MdlMappingNoWrite : 0));
+        Status = Context->UserVa != NULL ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = GetExceptionCode();
+    }
+
+    if (NT_SUCCESS(Status))
+        return Status;
+
+    IoFreeMdl(Context->Mdl);
+    Context->Mdl = NULL;
+fail:
+    MmUnmapIoSpace(Context->KernelVa, Context->NumberPages * PAGE_SIZE);
+    Context->KernelVa = NULL;
+    return Status;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+GnttabUnmapView(
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    )
+{
+    KAPC_STATE                        ApcState;
+    BOOLEAN                           Attach = Context->UserVa != NULL && PsGetCurrentProcess() != Context->Process;
+
+    if (Context->Map.NotifyOnCleanup && Context->KernelVa != NULL &&
+        (Context->Flags & XENIFACE_GNTTAB_USE_NOTIFY_OFFSET)) {
+        ((volatile CHAR *)Context->KernelVa)[Context->NotifyOffset] = 0;
+        KeMemoryBarrier();
+    }
+
+    if (Attach)
+        KeStackAttachProcess(Context->Process, &ApcState);
+
+    if (Context->UserVa != NULL) {
+        MmUnmapLockedPages(Context->UserVa, Context->Mdl);
+        Context->UserVa = NULL;
+    }
+
+    if (Attach)
+        KeUnstackDetachProcess(&ApcState);
+
+    if (Context->Mdl != NULL) {
+        IoFreeMdl(Context->Mdl);
+        Context->Mdl = NULL;
+    }
+
+    if (Context->KernelVa != NULL) {
+        MmUnmapIoSpace(Context->KernelVa, Context->NumberPages * PAGE_SIZE);
+        Context->KernelVa = NULL;
+    }
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+GnttabUnmapBatch(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    )
+{
+    NTSTATUS                          Results[XENBUS_GNTTAB_MAP_BATCH_COUNT_MAX];
+    NTSTATUS                          Status;
+    NTSTATUS                          FirstError = STATUS_SUCCESS;
+    ULONG                             Offset;
+    ULONG                             Count;
+    ULONG                             Index;
+    ULONG                             Remaining = 0;
+
+    for (Offset = 0; Offset < Context->NumberPages; Offset += Count) {
+        Count = min(Context->NumberPages - Offset, XENBUS_GNTTAB_MAP_BATCH_COUNT_MAX);
+        // A xenbus batch failure may leave Results unmodified.
+        for (Index = 0; Index < Count; Index++)
+            Results[Index] = STATUS_UNSUCCESSFUL;
+        Status = XENBUS_GNTTAB(UnmapForeignPages, &Fdo->GnttabInterface,
+                               Context->Map.Mapping, Offset, Count, Results);
+        if (!NT_SUCCESS(Status)) {
+            if (NT_SUCCESS(FirstError))
+                FirstError = Status;
+            for (Index = 0; Index < Count; Index++) {
+                if (!NT_SUCCESS(Results[Index]))
+                    Remaining++;
+            }
+        }
+        // Continue after errors. Xenbus invalidates handles for successfully
+        // unmapped pages, so repeated  passes are safe.
+    }
+
+    // Reset the deadline only when the remaining page count decreases.
+    if (Remaining < Context->Map.CleanupRemaining) {
+        Context->Map.CleanupRemaining = Remaining;
+        Context->Map.CleanupProgressTime = KeQueryUnbiasedInterruptTime();
+    }
+
+    Status = FirstError;
+    if (NT_SUCCESS(Status)) {
+        Status = XENBUS_GNTTAB(DestroyMapping, &Fdo->GnttabInterface, Context->Map.Mapping);
+        if (NT_SUCCESS(Status))
+            Context->Map.Mapping = NULL;
+    }
+
+    if (!NT_SUCCESS(Status) &&
+        KeQueryUnbiasedInterruptTime() - Context->Map.CleanupProgressTime >= GNTTAB_CLEANUP_TIMEOUT)
+        BUG("foreign mapping cleanup made no progress before deadline");
+
+    return Status;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+GnttabFinishMapCleanup(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    )
+{
+    NTSTATUS                          Status;
+
+    if (Context->Map.NotifyOnCleanup && (Context->Flags & XENIFACE_GNTTAB_USE_NOTIFY_PORT)) {
+        // Legacy maps have no mapping ID and notify only while the original
+        // channel is registered. Batched maps may send after owner close.
+        Status = Context->Map.NotifyChannel != NULL ?
+            EvtchnSend(Fdo, Context->Map.NotifyChannel, Context->Map.MappingId == 0) : STATUS_NOT_FOUND;
+
+        if (!NT_SUCCESS(Status))
+            Error("failed to notify port %lu: 0x%x\n", Context->NotifyPort, Status);
+    }
+    GnttabFreeContext(Fdo, Context);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+GnttabReleaseMap(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    )
+{
+    NTSTATUS                          Status;
+
+    GnttabUnmapView(Context);
+    if (Context->Map.Mapping != NULL) {
+        Context->Map.CleanupRemaining = Context->NumberPages;
+        Context->Map.CleanupProgressTime = KeQueryUnbiasedInterruptTime();
+        Status = GnttabUnmapBatch(Fdo, Context);
+        if (!NT_SUCCESS(Status)) {
+            // This context is no longer reachable by a client. Keep both its
+            // mapping and interface lifetime until the retry thread finishes.
+            Context->FileObject = NULL;
+            Error("grant unmap failed: 0x%x; retaining mapping %llu for cleanup retry\n",
+                  Status, Context->Map.MappingId);
+            InsertTailList(&Fdo->GnttabRetryList, &Context->Entry);
+            ThreadWake(Fdo->GnttabRetryThread);
+            return;
+        }
+    }
+    GnttabFinishMapCleanup(Fdo, Context);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+GnttabRetryThread(
+    _In_ PXENIFACE_THREAD     Self,
+    _In_ PVOID                Argument
+    )
+{
+    PXENIFACE_FDO             Fdo = Argument;
+    PKEVENT                   Event = ThreadGetEvent(Self);
+    LARGE_INTEGER             Delay;
+    PLIST_ENTRY               Entry, Next;
+    PXENIFACE_GNTTAB_CONTEXT  Context;
+    BOOLEAN                   Retry;
+
+    Delay.QuadPart = -10000000; // One second between failed cleanup passes.
+    Retry = FALSE;
+    do {
+        (VOID)KeWaitForSingleObject(Event, Executive, KernelMode, FALSE, Retry ? &Delay : NULL);
+        KeClearEvent(Event);
+        AcquireMutex(&Fdo->GnttabLock);
+        for (Entry = Fdo->GnttabRetryList.Flink; Entry != &Fdo->GnttabRetryList; Entry = Next) {
+            Next = Entry->Flink;
+            Context = CONTAINING_RECORD(Entry, XENIFACE_GNTTAB_CONTEXT, Entry);
+            if (NT_SUCCESS(GnttabUnmapBatch(Fdo, Context))) {
+                RemoveEntryList(Entry);
+                GnttabFinishMapCleanup(Fdo, Context);
+            }
+        }
+
+        Retry = !IsListEmpty(&Fdo->GnttabRetryList);
+        ReleaseMutex(&Fdo->GnttabLock);
+    } while (!ThreadIsAlerted(Self) || Retry);
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+GnttabCleanup(
+    _In_ PXENIFACE_FDO        Fdo,
+    _In_opt_ PFILE_OBJECT     FileObject
+    )
+{
+    PLIST_ENTRY               Entry, Next;
+    PXENIFACE_GNTTAB_CONTEXT  Context;
+    XENIFACE_GNTTAB_CONTEXT   Seek = {0};
+    PIRP                      Irp;
+    KAPC_STATE                ApcState;
+    BOOLEAN                   Attach;
+    PEPROCESS                 Process;
+
+    AcquireMutex(&Fdo->GnttabLock);
+    if (FileObject == NULL)
+        Fdo->GnttabBusy = TRUE;
+
+    for (Entry = Fdo->MappingList.Flink; Entry != &Fdo->MappingList; Entry = Next) {
+        Next = Entry->Flink;
+        Context = CONTAINING_RECORD(Entry, XENIFACE_GNTTAB_CONTEXT, Entry);
+        if (FileObject != NULL && Context->FileObject != FileObject)
+            continue;
+
+        RemoveEntryList(Entry);
+        GnttabReleaseMap(Fdo, Context);
+    }
+
+    Seek.Cleanup = TRUE;
+    Seek.FileObject = FileObject;
+    for (Seek.Type = XENIFACE_GNTTAB_CONTEXT_GRANT; Seek.Type <= XENIFACE_GNTTAB_CONTEXT_MAP; Seek.Type++) {
+        while ((Irp = IoCsqRemoveNextIrp(&Fdo->IrpQueue, &Seek)) != NULL) {
+            Context = Irp->Tail.Overlay.DriverContext[0];
+            Process = Context->Process;
+            Attach = PsGetCurrentProcess() != Process;
+            if (Attach) {
+                ObReferenceObject(Process);
+                KeStackAttachProcess(Process, &ApcState);
+            }
+
+            if (Context->Type == XENIFACE_GNTTAB_CONTEXT_GRANT) {
+                GnttabFreeGrant(Fdo, Context);
+                IoFreeWorkItem(Irp->Tail.Overlay.DriverContext[1]);
+            } else {
+                GnttabFreeMap(Fdo, Context);
+            }
+
+            if (Attach) {
+                KeUnstackDetachProcess(&ApcState);
+                ObDereferenceObject(Process);
+            }
+
+            Irp->IoStatus.Status = STATUS_CANCELLED;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        }
+    }
+    ReleaseMutex(&Fdo->GnttabLock);
+
+    if (FileObject == NULL) {
+        // Keep the provider interfaces alive until deferred cleanup finishes.
+        // The retry thread needs GnttabLock, so wait with the mutex released.
+        (VOID)KeWaitForSingleObject(&Fdo->GnttabContextsEmpty, Executive, KernelMode, FALSE, NULL);
+        // The last cleanup signals while holding GnttabLock. Join that critical
+        // section before the FDO can tear down the lock or its provider interfaces.
+        AcquireMutex(&Fdo->GnttabLock);
+        ASSERT(Fdo->GnttabContextCount == 0);
+        ReleaseMutex(&Fdo->GnttabLock);
+    }
+}
+
 // Complete a canceled gnttab IRP, cleanup associated grant/map.
 _Function_class_(IO_WORKITEM_ROUTINE)
 VOID
@@ -50,7 +449,7 @@ CompleteGnttabIrp(
     PXENIFACE_FDO               Fdo = Dx->Fdo;
     PIRP                        Irp = Context;
     PXENIFACE_GNTTAB_CONTEXT    GnttabContext;
-    PIO_WORKITEM                WorkItem;
+    PIO_WORKITEM                CancelWorkItem;
     PEPROCESS                   Process;
     KAPC_STATE                  ApcState;
     BOOLEAN                     ChangeProcess;
@@ -58,7 +457,7 @@ CompleteGnttabIrp(
     ASSERT(Context != NULL);
 
     GnttabContext = Irp->Tail.Overlay.DriverContext[0];
-    WorkItem = Irp->Tail.Overlay.DriverContext[1];
+    CancelWorkItem = Irp->Tail.Overlay.DriverContext[1];
     Process = GnttabContext->Process;
 
     // The context is freed before we detach, so hold another process reference.
@@ -75,6 +474,9 @@ CompleteGnttabIrp(
     Trace("Irp %p, Process %p, Id %lu, Type %d, IRQL %d\n",
           Irp, GnttabContext->Process, GnttabContext->RequestId, GnttabContext->Type, KeGetCurrentIrql());
 
+    GnttabContext->CancelWorkItem = NULL; // The callback owns this work item now.
+    AcquireMutex(&Fdo->GnttabLock);
+
     switch (GnttabContext->Type) {
 
     case XENIFACE_GNTTAB_CONTEXT_GRANT:
@@ -89,11 +491,13 @@ CompleteGnttabIrp(
         ASSERT(FALSE);
     }
 
+    ReleaseMutex(&Fdo->GnttabLock);
+
     if (ChangeProcess)
         KeUnstackDetachProcess(&ApcState);
 
     ObDereferenceObject(Process);
-    IoFreeWorkItem(WorkItem);
+    IoFreeWorkItem(CancelWorkItem);
 
     Irp->IoStatus.Status = STATUS_CANCELLED;
     Irp->IoStatus.Information = 0;
@@ -371,7 +775,7 @@ IoctlGnttabPermitForeignAccess(
     // This IOCTL uses METHOD_NEITHER so we directly access user memory.
     if (ControlCode == IOCTL_XENIFACE_GNTTAB_PERMIT_FOREIGN_ACCESS) {
         // legacy IOCTL, convert the input to v2
-        Status = __CaptureUserBuffer(Buffer, InLen, &In1);
+        Status = __CaptureUserBuffer(Buffer, InLen, (PVOID *)&In1);
         if (!NT_SUCCESS(Status))
             goto fail2;
 
@@ -387,7 +791,7 @@ IoctlGnttabPermitForeignAccess(
         In->NotifyOffset = In1->NotifyOffset;
         In->NotifyPort = In1->NotifyPort;
     } else {
-        Status = __CaptureUserBuffer(Buffer, InLen, &In);
+        Status = __CaptureUserBuffer(Buffer, InLen, (PVOID *)&In);
         if (!NT_SUCCESS(Status))
             goto fail2;
     }
@@ -411,13 +815,12 @@ IoctlGnttabPermitForeignAccess(
         goto fail6;
 
     Status = STATUS_NO_MEMORY;
-    Context = __AllocatePoolWithTag(NonPagedPool, sizeof(XENIFACE_GNTTAB_CONTEXT), XENIFACE_POOL_TAG);
+    Context = GnttabAllocateContext(Fdo);
     if (Context == NULL)
         goto fail7;
 
     Context->Type = XENIFACE_GNTTAB_CONTEXT_GRANT;
-    Context->Process = PsGetCurrentProcess();
-    ObReferenceObject(Context->Process);
+    Context->FileObject = IoGetCurrentIrpStackLocation(Irp)->FileObject;
     Context->RemoteDomain = In->RemoteDomain;
     Context->UserVa = In->Address;
     Context->NumberPages = In->NumberPages;
@@ -493,9 +896,7 @@ fail9:
 
 fail8:
     Error("Fail8\n");
-    ObDereferenceObject(Context->Process);
-    RtlZeroMemory(Context, sizeof(*Context));
-    __FreePoolWithTag(Context, XENIFACE_POOL_TAG);
+    GnttabFreeContext(Fdo, Context);
 
 fail7:
     Error("Fail7\n");
@@ -522,7 +923,7 @@ fail1:
     return Status;
 }
 
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 VOID
 GnttabFreeGrant(
     _In_ PXENIFACE_FDO                  Fdo,
@@ -534,7 +935,7 @@ GnttabFreeGrant(
     Trace("Context %p\n", Context);
 
     ASSERT(Context->Type == XENIFACE_GNTTAB_CONTEXT_GRANT);
-    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+    ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
 
     if (Context->Flags & XENIFACE_GNTTAB_USE_NOTIFY_OFFSET) {
         if (Context->KernelVa != NULL) {
@@ -559,9 +960,7 @@ GnttabFreeGrant(
 
     GnttabStopSharing(Fdo, Context, Context->NumberPages);
 
-    ObDereferenceObject(Context->Process);
-    RtlZeroMemory(Context, sizeof(*Context));
-    __FreePoolWithTag(Context, XENIFACE_POOL_TAG);
+    GnttabFreeContext(Fdo, Context);
 }
 
 DECLSPEC_NOINLINE
@@ -575,7 +974,7 @@ IoctlGnttabRevokeForeignAccess(
     )
 {
     NTSTATUS                    Status;
-    XENIFACE_GNTTAB_CONTEXT     SeekContext;
+    XENIFACE_GNTTAB_CONTEXT     SeekContext = {0};
     PIRP                        PendingIrp;
     PXENIFACE_GNTTAB_CONTEXT    Context = NULL;
 
@@ -628,295 +1027,127 @@ fail1:
 DECLSPEC_NOINLINE
 NTSTATUS
 IoctlGnttabMapForeignPages(
-    _In_ PXENIFACE_FDO                          Fdo,
-    _In_ PVOID                                  Buffer,
-    _In_ ULONG                                  InLen,
-    _In_ ULONG                                  OutLen,
-    _Inout_ PIRP                                Irp
+    _In_    PXENIFACE_FDO                     Fdo,
+    _In_    PVOID                             Buffer,
+    _In_    ULONG                             InLen,
+    _In_    ULONG                             OutLen,
+    _Inout_ PIRP                              Irp
     )
 {
-    NTSTATUS                                    status;
-    PXENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN       In1 = NULL;
-    PXENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN_V2    In = NULL;
-    // XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_OUT_V2 is the same as XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_OUT
-    PXENIFACE_GNTTAB_MAP_FOREIGN_PAGES_OUT Out = Irp->UserBuffer;
-    ULONG ReferenceSize;
-    PXENIFACE_GNTTAB_CONTEXT Context;
-    ULONG ControlCode = IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.IoControlCode;
+    NTSTATUS                                  Status;
+    PVOID                                     Captured = NULL;
+    PXENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN     In1;
+    PXENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN_V2  In2;
+    PXENIFACE_GNTTAB_MAP_FOREIGN_PAGES_OUT    Out = Irp->UserBuffer;
+    PXENIFACE_GNTTAB_CONTEXT                  Context;
+    PULONG                                    References;
+    ULONG                                     Offset;
+    ULONG                                     Count;
+    PIO_STACK_LOCATION                        Stack = IoGetCurrentIrpStackLocation(Irp);
+    BOOLEAN Legacy = Stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_XENIFACE_GNTTAB_MAP_FOREIGN_PAGES;
 
-    ASSERT(ControlCode == IOCTL_XENIFACE_GNTTAB_MAP_FOREIGN_PAGES || ControlCode == IOCTL_XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_V2);
+    Offset = Legacy ? (ULONG)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN, References) :
+                      (ULONG)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN_V2, References);
+    if (InLen < Offset + sizeof(ULONG) || OutLen != sizeof(*Out))
+        return STATUS_INVALID_BUFFER_SIZE;
 
-    status = STATUS_NO_MEMORY;
-    Context = __AllocatePoolWithTag(NonPagedPool, sizeof(*Context), XENIFACE_POOL_TAG);
-    if (Context == NULL)
-        goto fail1;
+    if (InLen - Offset > GNTTAB_MAX_PAGES * sizeof(ULONG))
+        return STATUS_INVALID_PARAMETER;
+
+    Count = (InLen - Offset) / sizeof(ULONG);
+
+    Status = __CaptureUserBuffer(Buffer, InLen, &Captured);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Context = GnttabAllocateContext(Fdo);
+    if (Context == NULL) {
+        __FreeCapturedBuffer(Captured);
+        return STATUS_NO_MEMORY;
+    }
 
     Context->Type = XENIFACE_GNTTAB_CONTEXT_MAP;
-    Context->Process = PsGetCurrentProcess();
-    ObReferenceObject(Context->Process);
+    Context->FileObject = Stack->FileObject;
+    Context->UseRequestId = Legacy;
 
-    // This IOCTL uses METHOD_NEITHER so we directly access user memory.
-    if (ControlCode == IOCTL_XENIFACE_GNTTAB_MAP_FOREIGN_PAGES) {
-        status = STATUS_INVALID_BUFFER_SIZE;
-        if (InLen < sizeof(XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN)
-            || OutLen != sizeof(XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_OUT))
-            goto fail2;
-
-        In1 = Buffer;
-        ReferenceSize = InLen - (ULONG)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN, References);
-        if (ReferenceSize > GNTTAB_MAX_PAGES * sizeof(ULONG))
-            goto fail3;
-        status = __CaptureUserBuffer(Buffer, InLen, &In1);
-        if (!NT_SUCCESS(status))
-            goto fail4;
-
-        Context->UseRequestId = TRUE;
+    if (Legacy) {
+        In1 = Captured;
         Context->RequestId = In1->RequestId;
-
-        // legacy IOCTL, convert the input to v2
-        status = STATUS_NO_MEMORY;
-        In = __AllocatePoolWithTag(NonPagedPool,
-                                   (ULONG)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN_V2, References) + ReferenceSize,
-                                   XENIFACE_POOL_TAG);
-        if (In == NULL)
-            goto fail5;
-
-        In->RemoteDomain = In1->RemoteDomain;
-        In->NumberPages = In1->NumberPages;
-        In->NotifyOffset = In1->NotifyOffset;
-        In->NotifyPort = In1->NotifyPort;
-        In->Flags = In1->Flags;
-        memcpy(&In->References, &In1->References, ReferenceSize);
-
-        __FreeCapturedBuffer(In1);
-        In1 = NULL;
+        Context->RemoteDomain = In1->RemoteDomain;
+        Context->NumberPages = In1->NumberPages;
+        Context->Flags = In1->Flags;
+        Context->NotifyOffset = In1->NotifyOffset;
+        Context->NotifyPort = In1->NotifyPort;
+        References = In1->References;
     } else {
-        status = STATUS_INVALID_BUFFER_SIZE;
-        if (InLen < sizeof(XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN_V2)
-            || OutLen != sizeof(XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_OUT_V2))
-            goto fail2;
-
-        In = Buffer;
-        ReferenceSize = InLen - (ULONG)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_FOREIGN_PAGES_IN_V2, References);
-        if (ReferenceSize > GNTTAB_MAX_PAGES * sizeof(ULONG))
-            goto fail3;
-        status = __CaptureUserBuffer(Buffer, InLen, &In);
-        if (!NT_SUCCESS(status))
-            goto fail4;
-
-        Context->UseRequestId = FALSE;
-        Context->RequestId = 0;
+        In2 = Captured;
+        Context->RemoteDomain = In2->RemoteDomain;
+        Context->NumberPages = In2->NumberPages;
+        Context->Flags = In2->Flags;
+        Context->NotifyOffset = In2->NotifyOffset;
+        Context->NotifyPort = In2->NotifyPort;
+        References = In2->References;
     }
 
-    // At this point we only access In.
-    status = STATUS_INVALID_PARAMETER;
-    if (In->NumberPages == 0 ||
-        In->NumberPages > GNTTAB_MAX_PAGES ||
-        In->NumberPages * sizeof(ULONG) > ReferenceSize) {
-        goto fail6;
-    }
+    Status = STATUS_INVALID_PARAMETER;
+    if (Context->NumberPages == 0 || Context->NumberPages > Count ||
+        ((Context->Flags & XENIFACE_GNTTAB_USE_NOTIFY_OFFSET) &&
+         (Context->NotifyOffset >= Context->NumberPages * PAGE_SIZE || (Context->Flags & XENIFACE_GNTTAB_READONLY))) ||
+        (Legacy && FindGnttabIrp(Fdo, Context) != NULL))
+        goto fail;
 
-    if ((In->Flags & XENIFACE_GNTTAB_USE_NOTIFY_OFFSET) &&
-        (In->NotifyOffset >= In->NumberPages * PAGE_SIZE ||
-         (In->Flags & XENIFACE_GNTTAB_READONLY))) {
-        goto fail7;
-    }
+    if (Context->Flags & XENIFACE_GNTTAB_USE_NOTIFY_PORT)
+        Context->Map.NotifyChannel = EvtchnReference(Fdo, Context->NotifyPort, NULL);
 
-    Context->RemoteDomain = In->RemoteDomain;
-    Context->NumberPages = In->NumberPages;
-    Context->Flags = In->Flags;
-    Context->NotifyOffset = In->NotifyOffset;
-    Context->NotifyPort = In->NotifyPort;
+    // Allocate cancellation resources before queuing a pending request.
+    Context->CancelWorkItem = IoAllocateWorkItem(Fdo->Dx->DeviceObject);
+    Status = STATUS_NO_MEMORY;
+    if (Context->CancelWorkItem == NULL)
+        goto fail;
 
-    Trace("> RemoteDomain %d, NumberPages %lu, Flags 0x%x, Offset 0x%x, Port %d, Process %p, Id %lu\n",
-          Context->RemoteDomain, Context->NumberPages, Context->Flags, Context->NotifyOffset, Context->NotifyPort,
-          Context->Process, Context->RequestId);
+    Status = GnttabMapBatch(Fdo, Context, References);
+    if (!NT_SUCCESS(Status))
+        goto fail;
 
-#if DBG
-    for (ULONG PageIndex = 0; PageIndex < In->NumberPages; PageIndex++)
-        Info("> Ref %d\n", In->References[PageIndex]);
-#endif
+    Status = GnttabCreateUserView(Fdo, Context);
+    if (!NT_SUCCESS(Status))
+        goto fail;
 
-    status = STATUS_INVALID_PARAMETER;
-    if (FindGnttabIrp(Fdo, Context) != NULL)
-        goto fail8;
-
-    status = XENBUS_GNTTAB(MapForeignPages,
-                           &Fdo->GnttabInterface,
-                           Context->RemoteDomain,
-                           Context->NumberPages,
-                           In->References,
-                           Context->Flags & XENIFACE_GNTTAB_READONLY,
-                           &Context->Address);
-
-    if (!NT_SUCCESS(status))
-        goto fail9;
-
-    status = STATUS_INSUFFICIENT_RESOURCES;
-    Context->KernelVa = MmMapIoSpace(Context->Address, Context->NumberPages * PAGE_SIZE, MmCached);
-    if (Context->KernelVa == NULL)
-        goto fail10;
-
-    status = STATUS_NO_MEMORY;
-    Context->Mdl = IoAllocateMdl(Context->KernelVa, Context->NumberPages * PAGE_SIZE, FALSE, FALSE, NULL);
-    if (Context->Mdl == NULL)
-        goto fail11;
-
-    MmBuildMdlForNonPagedPool(Context->Mdl);
-
-    // map into user mode
-#pragma prefast(suppress: 6320) // we want to catch all exceptions
-    try {
-        Context->UserVa = MmMapLockedPagesSpecifyCache(Context->Mdl,
-                                                       UserMode,
-                                                       MmCached,
-                                                       NULL,
-                                                       FALSE,
-                                                       NormalPagePriority |
-                                                       ((Context->Flags & XENIFACE_GNTTAB_READONLY) ? MdlMappingNoWrite : 0));
-    } except (EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-        goto fail12;
-    }
-
-    Trace("< Context %p, Irp %p, Address %p, KernelVa %p, UserVa %p\n",
-          Context, Irp, Context->Address, Context->KernelVa, Context->UserVa);
-
-    // Pass the result to user mode.
-#pragma prefast(suppress: 6320) // we want to catch all exceptions
+#pragma prefast(suppress:6320)
     try {
         ProbeForWrite(Out, OutLen, 1);
         Out->Address = Context->UserVa;
-    } except(EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-        Error("Exception 0x%lx while probing/writing output buffer at %p, size 0x%lx\n", status, Out, OutLen);
-        goto fail13;
+    } except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = GetExceptionCode();
+        goto fail;
     }
 
-    // Insert the IRP/context into the pending queue.
-    // This also checks (again) if the request ID is unique for the calling process.
-    // Pre-allocate the cancel work item now (PASSIVE_LEVEL) so CsqCompleteCanceledIrp
-    // doesn't need to allocate at DISPATCH_LEVEL.
     Irp->Tail.Overlay.DriverContext[0] = Context;
-    Irp->Tail.Overlay.DriverContext[1] = IoAllocateWorkItem(Fdo->Dx->DeviceObject);
+    Irp->Tail.Overlay.DriverContext[1] = Context->CancelWorkItem;
+    Status = IoCsqInsertIrpEx(&Fdo->IrpQueue, Irp, NULL, Context);
+    if (!NT_SUCCESS(Status))
+        goto fail;
 
-    status = STATUS_INSUFFICIENT_RESOURCES;
-    if (Irp->Tail.Overlay.DriverContext[1] == NULL)
-        goto fail14;
-
-    status = IoCsqInsertIrpEx(&Fdo->IrpQueue, Irp, NULL, Context);
-    if (!NT_SUCCESS(status))
-        goto fail15;
-
-    __FreeCapturedBuffer(In);
-
+    __FreeCapturedBuffer(Captured);
     return STATUS_PENDING;
 
-fail15:
-    Error("Fail15\n");
-    IoFreeWorkItem(Irp->Tail.Overlay.DriverContext[1]);
-
-fail14:
-    Error("Fail14\n");
-
-fail13:
-    Error("Fail13\n");
-    MmUnmapLockedPages(Context->UserVa, Context->Mdl);
-
-fail12:
-    Error("Fail12\n");
-    IoFreeMdl(Context->Mdl);
-
-fail11:
-    Error("Fail11\n");
-    MmUnmapIoSpace(Context->KernelVa, Context->NumberPages * PAGE_SIZE);
-
-fail10:
-    Error("Fail10\n");
-    XENBUS_GNTTAB(UnmapForeignPages,
-                  &Fdo->GnttabInterface,
-                  Context->Address);
-
-fail9:
-    Error("Fail9\n");
-
-fail8:
-    Error("Fail8\n");
-
-fail7:
-    Error("Fail7\n");
-
-fail6:
-    Error("Fail6\n");
-    __FreeCapturedBuffer(In);
-
-fail5:
-    Error("Fail5\n");
-    __FreeCapturedBuffer(In1);
-
-fail4:
-    Error("Fail4\n");
-
-fail3:
-    Error("Fail3\n");
-
-fail2:
-    Error("Fail2\n");
-    ObDereferenceObject(Context->Process);
-    RtlZeroMemory(Context, sizeof(*Context));
-    __FreePoolWithTag(Context, XENIFACE_POOL_TAG);
-
-fail1:
-    Error("Fail1 (%08x)\n", status);
-    return status;
+fail:
+    __FreeCapturedBuffer(Captured);
+    GnttabReleaseMap(Fdo, Context); // Also retains partial mappings for retry.
+    return Status;
 }
 
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 DECLSPEC_NOINLINE
 VOID
 GnttabFreeMap(
-    _In_ PXENIFACE_FDO                  Fdo,
-    _Inout_ PXENIFACE_GNTTAB_CONTEXT    Context
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
     )
 {
-    NTSTATUS                            status;
-
     ASSERT(Context->Type == XENIFACE_GNTTAB_CONTEXT_MAP);
-    ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
-
-    Trace("Context %p\n", Context);
-
-    // Write the notify value while the grant is still mapped.
-    if (Context->Flags & XENIFACE_GNTTAB_USE_NOTIFY_OFFSET) {
-        ((PCHAR)Context->KernelVa)[Context->NotifyOffset] = 0;
-    }
-
-    // unmap from user address space
-    MmUnmapLockedPages(Context->UserVa, Context->Mdl);
-
-    IoFreeMdl(Context->Mdl);
-
-    // unmap from system space
-    MmUnmapIoSpace(Context->KernelVa, Context->NumberPages * PAGE_SIZE);
-
-    // undo mapping
-    status = XENBUS_GNTTAB(UnmapForeignPages,
-                           &Fdo->GnttabInterface,
-                           Context->Address);
-
-    ASSERT(NT_SUCCESS(status));
-
-    // Notify the peer after the map is fully gone.
-    if (Context->Flags & XENIFACE_GNTTAB_USE_NOTIFY_PORT) {
-        status = EvtchnNotify(Fdo, Context->NotifyPort, NULL);
-
-        if (!NT_SUCCESS(status)) // non-fatal, we must free memory
-            Error("failed to notify port %lu: 0x%x\n", Context->NotifyPort, status);
-    }
-
-    ObDereferenceObject(Context->Process);
-    RtlZeroMemory(Context, sizeof(*Context));
-    __FreePoolWithTag(Context, XENIFACE_POOL_TAG);
+    Context->Map.NotifyOnCleanup = TRUE;
+    GnttabReleaseMap(Fdo, Context);
 }
 
 DECLSPEC_NOINLINE
@@ -930,7 +1161,7 @@ IoctlGnttabUnmapForeignPages(
     )
 {
     NTSTATUS                    status;
-    XENIFACE_GNTTAB_CONTEXT     SeekContext;
+    XENIFACE_GNTTAB_CONTEXT     SeekContext = {0};
     PXENIFACE_GNTTAB_CONTEXT    Context;
     PIRP                        PendingIrp;
 
@@ -971,7 +1202,6 @@ IoctlGnttabUnmapForeignPages(
 
     Context = PendingIrp->Tail.Overlay.DriverContext[0];
     GnttabFreeMap(Fdo, Context);
-    IoFreeWorkItem(PendingIrp->Tail.Overlay.DriverContext[1]);
 
     PendingIrp->IoStatus.Status = STATUS_SUCCESS;
     PendingIrp->IoStatus.Information = 0;

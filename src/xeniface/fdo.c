@@ -858,6 +858,10 @@ FdoD3ToD0(
 
     KeLowerIrql(Irql);
 
+    AcquireMutex(&Fdo->GnttabLock);
+    Fdo->GnttabBusy = FALSE;
+    ReleaseMutex(&Fdo->GnttabLock);
+
     __FdoSetDevicePowerState(Fdo, PowerDeviceD0);
 
     PowerState.DeviceState = PowerDeviceD0;
@@ -2482,6 +2486,11 @@ FdoCreate(
     InitializeListHead(&Fdo->IrpList);
 
     KeInitializeSpinLock(&Fdo->GnttabCacheLock);
+    InitializeMutex(&Fdo->GnttabLock);
+    InitializeListHead(&Fdo->MappingList);
+    InitializeListHead(&Fdo->GnttabRetryList);
+    KeInitializeEvent(&Fdo->GnttabContextsEmpty, NotificationEvent, TRUE);
+    Fdo->GnttabBusy = TRUE;
 
     status = IoCsqInitializeEx(&Fdo->IrpQueue,
                                CsqInsertIrpEx,
@@ -2490,6 +2499,10 @@ FdoCreate(
                                CsqAcquireLock,
                                CsqReleaseLock,
                                CsqCompleteCanceledIrp);
+    if (!NT_SUCCESS(status))
+        goto fail14;
+
+    status = ThreadCreate(GnttabRetryThread, Fdo, &Fdo->GnttabRetryThread);
     if (!NT_SUCCESS(status))
         goto fail14;
 
@@ -2504,6 +2517,16 @@ FdoCreate(
 
 fail14:
     Error("fail14\n");
+
+    ASSERT(Fdo->GnttabContextCount == 0);
+    ASSERT(IsListEmpty(&Fdo->MappingList));
+    ASSERT(IsListEmpty(&Fdo->GnttabRetryList));
+    RtlZeroMemory(&Fdo->GnttabLock, sizeof(Fdo->GnttabLock));
+    RtlZeroMemory(&Fdo->MappingList, sizeof(Fdo->MappingList));
+    RtlZeroMemory(&Fdo->GnttabRetryList, sizeof(Fdo->GnttabRetryList));
+    RtlZeroMemory(&Fdo->GnttabContextsEmpty, sizeof(Fdo->GnttabContextsEmpty));
+    Fdo->GnttabBusy = FALSE;
+    Fdo->LastMappingId = 0;
 
     RtlZeroMemory(&Fdo->GnttabCacheLock, sizeof (KSPIN_LOCK));
     ASSERT(IsListEmpty(&Fdo->IrpList));
@@ -2625,7 +2648,21 @@ FdoDestroy(
          FunctionDeviceObject,
          __FdoGetName(Fdo));
 
+    ThreadAlert(Fdo->GnttabRetryThread);
+    ThreadJoin(Fdo->GnttabRetryThread);
+    Fdo->GnttabRetryThread = NULL;
+
     Dx->Fdo = NULL;
+
+    ASSERT(Fdo->GnttabContextCount == 0);
+    ASSERT(IsListEmpty(&Fdo->MappingList));
+    ASSERT(IsListEmpty(&Fdo->GnttabRetryList));
+    RtlZeroMemory(&Fdo->GnttabLock, sizeof(Fdo->GnttabLock));
+    RtlZeroMemory(&Fdo->MappingList, sizeof(Fdo->MappingList));
+    RtlZeroMemory(&Fdo->GnttabRetryList, sizeof(Fdo->GnttabRetryList));
+    RtlZeroMemory(&Fdo->GnttabContextsEmpty, sizeof(Fdo->GnttabContextsEmpty));
+    Fdo->GnttabBusy = FALSE;
+    Fdo->LastMappingId = 0;
 
     RtlZeroMemory(&Fdo->GnttabCacheLock, sizeof (KSPIN_LOCK));
     ASSERT(IsListEmpty(&Fdo->IrpList));

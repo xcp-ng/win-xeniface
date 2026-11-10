@@ -99,10 +99,15 @@ CsqPeekNextIrp(
             Context = NextIrp->Tail.Overlay.DriverContext[0];
 
             BOOL Match = TargetContext->Type == Context->Type &&
-                         TargetContext->Process == Context->Process;
-            if (TargetContext->UseRequestId != Context->UseRequestId)
+                         (TargetContext->Process == NULL ||
+                          TargetContext->Process == Context->Process) &&
+                         (TargetContext->FileObject == NULL ||
+                          TargetContext->FileObject == Context->FileObject);
+            if (TargetContext->Cleanup) {
+                // File/device cleanup matches every request owned by the file.
+            } else if (TargetContext->UseRequestId != Context->UseRequestId) {
                 Match = FALSE;
-            else if (TargetContext->UseRequestId)
+            } else if (TargetContext->UseRequestId)
                 Match = Match && (TargetContext->RequestId == Context->RequestId);
             else
                 Match = Match && (TargetContext->UserVa == Context->UserVa);

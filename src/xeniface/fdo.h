@@ -102,6 +102,15 @@ typedef struct _XENIFACE_FDO {
 
     PXENBUS_GNTTAB_CACHE            GnttabCache;
 
+    BOOLEAN                         GnttabBusy;
+    XENIFACE_MUTEX                  GnttabLock;
+    LIST_ENTRY                      MappingList;
+    LIST_ENTRY                      GnttabRetryList;
+    PXENIFACE_THREAD                GnttabRetryThread;
+    KEVENT                          GnttabContextsEmpty;
+    ULONG                           GnttabContextCount;
+    ULONGLONG                       LastMappingId;
+
     #define MAX_SESSIONS    (65536)
 
     int                             WmiReady;

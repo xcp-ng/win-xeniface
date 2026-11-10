@@ -73,6 +73,8 @@ typedef struct _XENIFACE_GNTTAB_CONTEXT {
     LIST_ENTRY                   Entry;
     XENIFACE_GNTTAB_CONTEXT_TYPE Type;
     BOOLEAN                      UseRequestId; // true for legacy IOCTLs
+    BOOLEAN                      Cleanup; // flag for queue search to ignore request ID/address
+                                          // during cleanup
     ULONG                        RequestId;
     PEPROCESS                    Process;
     USHORT                       RemoteDomain;
@@ -80,13 +82,22 @@ typedef struct _XENIFACE_GNTTAB_CONTEXT {
     XENIFACE_GNTTAB_PAGE_FLAGS   Flags;
     ULONG                        NotifyOffset;
     ULONG                        NotifyPort;
-    union {
-        PXENBUS_GNTTAB_ENTRY     *Grants; // permit
-        PHYSICAL_ADDRESS         Address; // map
-    };
     PVOID                        KernelVa;
     PVOID                        UserVa;
     PMDL                         Mdl;
+    PFILE_OBJECT                 FileObject;
+    PIO_WORKITEM                 CancelWorkItem;
+    union {
+        PXENBUS_GNTTAB_ENTRY     *Grants; // permit
+        struct {
+            PXENBUS_GNTTAB_MAPPING   Mapping;
+            ULONGLONG                MappingId;
+            ULONGLONG                CleanupProgressTime;
+            ULONG                    CleanupRemaining; // conservative upper bound, never increases after release
+            PXENIFACE_EVTCHN_CONTEXT NotifyChannel; // retained by mappings with port notifications
+            BOOLEAN                  NotifyOnCleanup;
+        } Map;
+    };
 } XENIFACE_GNTTAB_CONTEXT, *PXENIFACE_GNTTAB_CONTEXT;
 #pragma warning(pop)
 
@@ -351,18 +362,75 @@ CompleteGnttabIrp(
     _In_opt_ PVOID      Context
     );
 
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 VOID
 GnttabFreeGrant(
     _In_ PXENIFACE_FDO                  Fdo,
     _Inout_ PXENIFACE_GNTTAB_CONTEXT    Context
     );
 
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_(PASSIVE_LEVEL)
 VOID
 GnttabFreeMap(
-    _In_ PXENIFACE_FDO                  Fdo,
-    _Inout_ PXENIFACE_GNTTAB_CONTEXT    Context
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+GnttabCleanup(
+    _In_ PXENIFACE_FDO        Fdo,
+    _In_opt_ PFILE_OBJECT     FileObject
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+GnttabRetryThread(
+    _In_ PXENIFACE_THREAD     Self,
+    _In_ PVOID                Argument
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+_Ret_maybenull_
+PXENIFACE_GNTTAB_CONTEXT
+GnttabAllocateContext(
+    _In_ PXENIFACE_FDO        Fdo
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+GnttabFreeContext(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+GnttabCreateMap(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+GnttabMapBatch(
+    _In_ PXENIFACE_FDO                       Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT         Context,
+    _In_reads_(Context->NumberPages) PULONG  References
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+GnttabCreateUserView(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
+    );
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+GnttabReleaseMap(
+    _In_ PXENIFACE_FDO                Fdo,
+    _Inout_ PXENIFACE_GNTTAB_CONTEXT  Context
     );
 
 NTSTATUS

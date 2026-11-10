@@ -165,6 +165,10 @@ XenIfaceCleanup(
     KIRQL                       Irql;
     LIST_ENTRY                  ToFree;
 
+    // Clean up grants and mappings before closing event channels.
+    // For device cleanup, finish deferred work before releasing the interfaces.
+    GnttabCleanup(Fdo, FileObject);
+
     // store watches
     InitializeListHead(&ToFree);
     KeAcquireSpinLock(&Fdo->StoreWatchLock, &Irql);
@@ -246,6 +250,7 @@ XenIfaceIoctl(
     )
 {
     NTSTATUS            status;
+    BOOLEAN             GnttabLocked = FALSE;
     PIO_STACK_LOCATION  Stack = IoGetCurrentIrpStackLocation(Irp);
     PVOID               Buffer = Irp->AssociatedIrp.SystemBuffer;
     ULONG               InLen = Stack->Parameters.DeviceIoControl.InputBufferLength;
@@ -259,6 +264,19 @@ XenIfaceIoctl(
     status = WdmlibIoValidateDeviceIoControlAccess(Irp, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
     if (status != STATUS_SUCCESS)
         goto done;
+
+    if (ControlCode >= IOCTL_XENIFACE_GNTTAB_PERMIT_FOREIGN_ACCESS &&
+        ControlCode <= IOCTL_XENIFACE_GNTTAB_UNMAP_FOREIGN_PAGES_V2) {
+        AcquireMutex(&Fdo->GnttabLock);
+        GnttabLocked = TRUE;
+        status = STATUS_DEVICE_NOT_READY;
+        if (Fdo->GnttabBusy || !Fdo->InterfacesAcquired)
+            goto done;
+
+        status = STATUS_FILE_CLOSED;
+        if (Stack->FileObject != NULL && (Stack->FileObject->Flags & FO_CLEANUP_COMPLETE))
+            goto done;
+    }
 
     switch (ControlCode) {
         // store
@@ -373,6 +391,8 @@ XenIfaceIoctl(
     }
 
 done:
+    if (GnttabLocked)
+        ReleaseMutex(&Fdo->GnttabLock);
 
     // A pending request can already belong to a cancellation/cleanup worker.
     if (status != STATUS_PENDING) {
