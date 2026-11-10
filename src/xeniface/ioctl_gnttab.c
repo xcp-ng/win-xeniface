@@ -700,6 +700,56 @@ IoctlGnttabDestroyMapping(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
+IoctlGnttabMapPages(
+    _In_ PXENIFACE_FDO             Fdo,
+    _Inout_ PVOID                  Buffer,
+    _In_ ULONG                     InLen,
+    _In_ ULONG                     OutLen,
+    _In_opt_ PFILE_OBJECT          FileObject,
+    _Out_ PULONG_PTR               Info
+    )
+{
+    XENIFACE_GNTTAB_MAP_PAGES_IN   *Pages = Buffer;
+    XENIFACE_GNTTAB_MAP_PAGES_OUT  *Out = Buffer;
+    PXENIFACE_GNTTAB_CONTEXT       Context;
+    NTSTATUS                       Status;
+    ULONG                          Count;
+
+    *Info = 0;
+    if (InLen < (ULONG)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_PAGES_IN, References) || OutLen != sizeof(*Out))
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    Count = Pages->Mapping.NumberPages;
+    if (Count == 0 || Count > XENBUS_GNTTAB_MAP_BATCH_COUNT_MAX)
+        return STATUS_INVALID_PARAMETER;
+
+    if (InLen != (ULONG)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_PAGES_IN, References[Count]))
+        return STATUS_INVALID_BUFFER_SIZE;
+
+    Status = GnttabAllocateMappingContext(Fdo, &Pages->Mapping, FileObject, &Context);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    Status = GnttabMapBatch(Fdo, Context, Pages->References);
+    if (NT_SUCCESS(Status))
+        Status = GnttabCreateUserView(Fdo, Context);
+
+    if (!NT_SUCCESS(Status)) {
+        GnttabReleaseMap(Fdo, Context);
+        return Status;
+    }
+
+    Context->Map.MappingId = ++Fdo->LastMappingId;
+    Context->Map.NotifyOnCleanup = TRUE;
+    InsertTailList(&Fdo->MappingList, &Context->Entry);
+    Out->Id = Context->Map.MappingId;
+    Out->Address = (ULONGLONG)Context->UserVa;
+    *Info = sizeof(*Out);
+    return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
 IoctlGnttabUnmapPages(
     _In_ PXENIFACE_FDO          Fdo,
     _In_ PVOID                  Buffer,

@@ -782,6 +782,60 @@ XcGnttabDestroyMapping(
     return XcGnttabControl(Xc, IOCTL_XENIFACE_GNTTAB_DESTROY_MAPPING, &In, sizeof(In), NULL, 0);
 }
 
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabMapPages(
+    _In_ PXENCONTROL_CONTEXT            Xc,
+    _In_ USHORT                         RemoteDomain,
+    _In_ ULONG                          NumberPages,
+    _In_reads_(NumberPages) const ULONG *References,
+    _In_ ULONG                          NotifyOffset,
+    _In_ ULONG                          NotifyPort,
+    _In_ XENIFACE_GNTTAB_PAGE_FLAGS     Flags,
+    _Out_ ULONGLONG                     *Id,
+    _Outptr_ PVOID                      *Address
+    )
+{
+    ULONG InBuffer[sizeof(XENIFACE_GNTTAB_CREATE_MAPPING_IN) / sizeof(ULONG) +
+                   XENIFACE_GNTTAB_BATCH_COUNT_MAX];
+    XENIFACE_GNTTAB_MAP_PAGES_IN *In = (PVOID)InBuffer;
+    XENIFACE_GNTTAB_MAP_PAGES_OUT Out = {0};
+    DWORD Status, InSize;
+
+    if (Id != NULL)
+        *Id = 0;
+
+    if (Address != NULL)
+        *Address = NULL;
+
+    if (Xc == NULL || Id == NULL || Address == NULL || References == NULL ||
+        NumberPages == 0 || NumberPages > XENIFACE_GNTTAB_BATCH_COUNT_MAX)
+        return ERROR_INVALID_PARAMETER;
+
+    In->Mapping.NumberPages = NumberPages;
+    In->Mapping.RemoteDomain = RemoteDomain;
+    In->Mapping.Reserved = 0;
+    In->Mapping.Flags = Flags;
+    In->Mapping.NotifyOffset = NotifyOffset;
+    In->Mapping.NotifyPort = NotifyPort;
+    memcpy(In->References, References, NumberPages * sizeof(ULONG));
+    InSize = (DWORD)FIELD_OFFSET(XENIFACE_GNTTAB_MAP_PAGES_IN, References[NumberPages]);
+    Status = XcGnttabControl(Xc, IOCTL_XENIFACE_GNTTAB_MAP_PAGES,
+                             In, InSize, &Out, sizeof(Out));
+
+    if (Status == ERROR_SUCCESS && (Out.Id == 0 || Out.Address == 0))
+        Status = ERROR_INVALID_DATA;
+
+    if (Status == ERROR_INVALID_DATA && Out.Id != 0)
+        (VOID)XcGnttabUnmapPages(Xc, Out.Id);
+
+    if (Status == ERROR_SUCCESS) {
+        *Id = Out.Id;
+        *Address = (PVOID)Out.Address;
+    }
+    return Status;
+}
+
 DWORD
 XcGnttabUnmapPages(
     _In_ PXENCONTROL_CONTEXT Xc,

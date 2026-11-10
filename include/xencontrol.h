@@ -298,7 +298,7 @@ XcGnttabCreateMapping(
 
 /*! \brief Map a batch of foreign pages into an existing mapping
     \param Xc Xencontrol handle returned by XcOpen()
-    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \param Id Mapping ID returned by XcGnttabCreateMapping() or XcGnttabMapPages()
     \param Offset Starting page index in the mapping
     \param NumberPages Number of 4k pages to map, from 1 to XENIFACE_GNTTAB_BATCH_COUNT_MAX
     \param References An array of Xen grant numbers for every page in the batch
@@ -324,7 +324,7 @@ XcGnttabMapBatch(
 
 /*! \brief Create a user-mode view of a fully populated mapping
     \param Xc Xencontrol handle returned by XcOpen()
-    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \param Id Mapping ID returned by XcGnttabCreateMapping() or XcGnttabMapPages()
     \param Address Local user mode address of the mapped memory region
     \return Win32 error code
 
@@ -343,7 +343,7 @@ XcGnttabCreateUserView(
 
 /*! \brief Unmap a batch of foreign pages from an existing mapping
     \param Xc Xencontrol handle returned by XcOpen()
-    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \param Id Mapping ID returned by XcGnttabCreateMapping() or XcGnttabMapPages()
     \param Offset Starting page index in the mapping
     \param NumberPages Number of 4k pages to unmap, from 1 to XENIFACE_GNTTAB_BATCH_COUNT_MAX
     \param BatchStatus NTSTATUS value for batch processing
@@ -375,7 +375,7 @@ XcGnttabUnmapBatch(
 
 /*! \brief Destroy an empty mapping and invalidate its ID
     \param Xc Xencontrol handle returned by XcOpen()
-    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \param Id Mapping ID returned by XcGnttabCreateMapping() or XcGnttabMapPages()
     \return Win32 error code
 
     All pages must be unmapped. A successful call frees the mapping and sends
@@ -388,9 +388,43 @@ XcGnttabDestroyMapping(
     _In_ ULONGLONG           Id
     );
 
+/*! \brief Create a mapping, map one batch, and obtain its user-mode view
+    \param Xc Xencontrol handle returned by XcOpen()
+    \param RemoteDomain ID of a remote domain that has granted access to the pages
+    \param NumberPages Number of 4k pages to map, from 1 to XENIFACE_GNTTAB_BATCH_COUNT_MAX
+    \param References An array of Xen grant numbers for every mapped page
+    \param NotifyOffset Offset of a byte in the mapped region that will be set to 0 when the view is removed, if enabled
+    \param NotifyPort Local port number of an open event channel that will be notified after mapping destruction, if enabled
+    \param Flags Map and notification options
+    \param Id Opaque mapping ID
+    \param Address Local user mode address of the mapped memory region
+    \return Win32 error code
+
+    Returns ERROR_SUCCESS only after every page and the user view are ready.
+    On failure, \a Id is zero and \a Address is NULL. The driver owns rollback,
+    including deferred cleanup if unmapping partially successful pages fails.
+    Use XcGnttabCreateMapping(), XcGnttabMapBatch() and XcGnttabCreateUserView()
+    to inspect page results or drive map retries. Notifications are enabled only
+    after mapping and view creation succeed.
+*/
+XENCONTROL_API
+_Success_(return == ERROR_SUCCESS)
+DWORD
+XcGnttabMapPages(
+    _In_ PXENCONTROL_CONTEXT            Xc,
+    _In_ USHORT                         RemoteDomain,
+    _In_ ULONG                          NumberPages,
+    _In_reads_(NumberPages) const ULONG *References,
+    _In_ ULONG                          NotifyOffset,
+    _In_ ULONG                          NotifyPort,
+    _In_ XENIFACE_GNTTAB_PAGE_FLAGS     Flags,
+    _Out_ ULONGLONG                     *Id,
+    _Outptr_ PVOID                      *Address
+    );
+
 /*! \brief Unmap all foreign pages and destroy the mapping
     \param Xc Xencontrol handle returned by XcOpen()
-    \param Id Mapping ID returned by XcGnttabCreateMapping()
+    \param Id Mapping ID returned by XcGnttabCreateMapping() or XcGnttabMapPages()
     \return Win32 error code
 
     Stop all memory accesses before calling. On ERROR_SUCCESS the address and ID

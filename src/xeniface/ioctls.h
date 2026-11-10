@@ -430,6 +430,19 @@ IoctlGnttabDestroyMapping(
     _In_opt_ PFILE_OBJECT       FileObject
     );
 
+// One-shot map with legacy rollback behavior in case of failure
+// (1 to XENIFACE_GNTTAB_BATCH_COUNT_MAX pages).
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+IoctlGnttabMapPages(
+    _In_ PXENIFACE_FDO             Fdo,
+    _Inout_ PVOID                  Buffer,
+    _In_ ULONG                     InLen,
+    _In_ ULONG                     OutLen,
+    _In_opt_ PFILE_OBJECT          FileObject,
+    _Out_ PULONG_PTR               Info
+    );
+
 // Release the mapping, retaining failed cleanup for retry.
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS

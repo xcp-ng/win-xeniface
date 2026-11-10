@@ -505,6 +505,23 @@ typedef struct _XENIFACE_GNTTAB_UNMAP_FOREIGN_PAGES_IN_V2 {
 #define IOCTL_XENIFACE_GNTTAB_DESTROY_MAPPING \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82C, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+/*! \brief Create a mapping, map one batch, and obtain its user-mode view
+
+    Completes synchronously and succeeds only when every page is mapped and
+    the view is ready. A failure rolls back the entire request, the driver
+    retains failed rollback cleanup for retry.
+
+    The ID has the same process and file ownership as IDs returned by
+    IOCTL_XENIFACE_GNTTAB_CREATE_MAPPING. Use IOCTL_XENIFACE_GNTTAB_UNMAP_PAGES
+    to release the entire mapping.
+
+    Input: XENIFACE_GNTTAB_MAP_PAGES_IN
+
+    Output: XENIFACE_GNTTAB_MAP_PAGES_OUT
+*/
+#define IOCTL_XENIFACE_GNTTAB_MAP_PAGES \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x82E, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 /*! \brief Unmap all foreign pages and destroy the mapping
 
     Stop all accesses to the user-mode view before calling. Removes the view
@@ -539,6 +556,22 @@ typedef struct _XENIFACE_GNTTAB_CREATE_MAPPING_IN {
 typedef struct _XENIFACE_GNTTAB_MAPPING_ID {
     ULONGLONG Id; /*!< Opaque mapping ID; zero is invalid */
 } XENIFACE_GNTTAB_MAPPING_ID;
+
+/*! \brief Input for IOCTL_XENIFACE_GNTTAB_MAP_PAGES
+
+    Buffer size: FIELD_OFFSET(XENIFACE_GNTTAB_MAP_PAGES_IN, References[NumberPages]) bytes
+*/
+typedef struct _XENIFACE_GNTTAB_MAP_PAGES_IN {
+    XENIFACE_GNTTAB_CREATE_MAPPING_IN Mapping; /*!< Creation parameters; at most XENIFACE_GNTTAB_BATCH_COUNT_MAX pages */
+    ULONG References[ANYSIZE_ARRAY]; /*!< Xen grant references in page order */
+} XENIFACE_GNTTAB_MAP_PAGES_IN;
+
+/*! \brief Output for IOCTL_XENIFACE_GNTTAB_MAP_PAGES
+*/
+typedef struct _XENIFACE_GNTTAB_MAP_PAGES_OUT {
+    ULONGLONG Id;      /*!< Opaque mapping ID; zero is invalid */
+    ULONGLONG Address; /*!< User-mode address */
+} XENIFACE_GNTTAB_MAP_PAGES_OUT;
 
 /*! \brief Input for IOCTL_XENIFACE_GNTTAB_MAP_BATCH
     Buffer size: FIELD_OFFSET(XENIFACE_GNTTAB_MAP_BATCH_IN, References[NumberPages]) bytes

@@ -383,6 +383,10 @@ XenIfaceIoctl(
         status = IoctlGnttabDestroyMapping(Fdo, Buffer, InLen, OutLen, Stack->FileObject);
         break;
 
+    case IOCTL_XENIFACE_GNTTAB_MAP_PAGES:
+        status = IoctlGnttabMapPages(Fdo, Buffer, InLen, OutLen, Stack->FileObject, &Irp->IoStatus.Information);
+        break;
+
     case IOCTL_XENIFACE_GNTTAB_UNMAP_PAGES:
         Irp->IoStatus.Information = 0;
         status = IoctlGnttabUnmapPages(Fdo, Buffer, InLen, OutLen, Stack->FileObject);
