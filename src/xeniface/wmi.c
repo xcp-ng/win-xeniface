@@ -203,7 +203,7 @@ Utf16FromUtf32(
         w = u - 1;
         x = utf32 & 0xFFFF;
         utf16[0] = 0xD800 | (w << 6) | (x >> 10);
-        utf16[1] = 0xDC00 | (x & 0x3F);
+        utf16[1] = 0xDC00 | (x & 0x3FF);
         return 2;
     } else {
         utf16[0] = utf32 & 0xFFFF;
