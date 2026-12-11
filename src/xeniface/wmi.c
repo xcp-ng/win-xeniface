@@ -355,7 +355,7 @@ GetUTF8String(
     )
 {
     ULONG               utf32;
-    USHORT              bytecount = 0;
+    ULONG               bytecount = 0;
     USHORT              i = 0;
 
     while (i < bufsize / sizeof(WCHAR)) {
@@ -365,12 +365,17 @@ GetUTF8String(
 
     utf8->Length = 0;
     utf8->MaximumLength = 0;
+    utf8->Buffer = NULL;
+
+    if (bytecount > MAXUSHORT - sizeof(WCHAR))
+        return STATUS_INVALID_PARAMETER;
+
     utf8->Buffer = WmiAllocate(bytecount + sizeof(WCHAR));
     if (utf8->Buffer == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    utf8->Length = bytecount;
-    utf8->MaximumLength = bytecount + sizeof(WCHAR);
+    utf8->Length = (USHORT)bytecount;
+    utf8->MaximumLength = (USHORT)(bytecount + sizeof(WCHAR));
 
     bytecount = 0;
     i = 0;
