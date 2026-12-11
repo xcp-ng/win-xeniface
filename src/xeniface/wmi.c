@@ -55,6 +55,8 @@
 #define UTF8MASK3 0x1FF800
 #define UTF8MASK4 0x1F0000
 
+#define UTF32_REPLACEMENT   0xFFFD
+
 typedef enum _WMI_TYPE {
     WMI_DONE,
     WMI_STRING,
@@ -125,17 +127,28 @@ WmiFree(
 // prior to Windows 7.
 static USHORT
 Utf32FromUtf16(
-    _Out_ PULONG        utf32,
-    _In_ const WCHAR    *utf16
+    _Out_ PULONG                    utf32,
+    _In_reads_(length) const WCHAR  *utf16,
+    _In_ ULONG                      length
     )
 {
-    ULONG               w;
-    ULONG               u;
-    ULONG               xa;
-    ULONG               xb;
-    ULONG               x;
+    ULONG                           w;
+    ULONG                           u;
+    ULONG                           xa;
+    ULONG                           xb;
+    ULONG                           x;
 
-    if (((utf16[0]) & 0xFC00) == 0xD800) {
+    ASSERT3U(length, !=, 0);
+
+    if (((utf16[0]) & 0xFC00) == 0xDC00) {
+        *utf32 = UTF32_REPLACEMENT;
+        return 1;
+    } else if (((utf16[0]) & 0xFC00) == 0xD800) {
+        if (length < 2 || ((utf16[1]) & 0xFC00) != 0xDC00) {
+            *utf32 = UTF32_REPLACEMENT;
+            return 1;
+        }
+
         w = ((utf16[0]) & 0X03FF) >> 6;
         u = w + 1;
         xa = utf16[0] & 0x3F;
@@ -155,37 +168,47 @@ Utf32FromUtf8(
     _In_ const CHAR *utf8
     )
 {
-    ULONG           y;
-    ULONG           x;
-    ULONG           z;
-    ULONG           ua;
-    ULONG           ub;
-    ULONG           u;
+    UCHAR           lead = (UCHAR)utf8[0];
+    USHORT          length;
+    ULONG           minimum;
+    ULONG           value;
+    USHORT          i;
 
-    if ((utf8[0] & 0x80) == 0) {
-        *utf32 = utf8[0];
+    if ((lead & 0x80) == 0) {
+        *utf32 = lead;
         return 1;
-    } else if ((utf8[0] & 0xE0) == 0xC0) {
-        y = utf8[0] & 0x1F;
-        x = utf8[1] & 0x3F;
-        *utf32 = (y << 6) | x;
-        return 2;
-    } else if ((utf8[0] & 0xF0) == 0xE0) {
-        z = utf8[0] & 0x0F;
-        y = utf8[1] & 0x3F;
-        x = utf8[2] & 0x3F;
-        *utf32 = (z << 12) | (y << 6) | x;
-       return 3;
+    } else if ((lead & 0xE0) == 0xC0) {
+        length = 2;
+        minimum = 0x80;
+        value = lead & 0x1F;
+    } else if ((lead & 0xF0) == 0xE0) {
+        length = 3;
+        minimum = 0x800;
+        value = lead & 0x0F;
+    } else if ((lead & 0xF8) == 0xF0) {
+        length = 4;
+        minimum = 0x10000;
+        value = lead & 0x07;
     } else {
-        ua = utf8[0] & 0x7;
-        ub = (utf8[1] & 0x30) >> 4;
-        u = (ua << 2) | ub;
-        z = utf8[1] & 0x0f;
-        y = utf8[2] & 0x3f;
-        x = utf8[3] & 0x3f;
-        *utf32 = (u << 16) | (z << 12) | (y << 6) | x;
-        return 4;
+        *utf32 = UTF32_REPLACEMENT;
+        return 1;
     }
+
+    for (i = 1; i < length; i++) {
+        if ((utf8[i] & 0xC0) != 0x80) {
+            *utf32 = UTF32_REPLACEMENT;
+            return 1;
+        }
+        value = (value << 6) | (utf8[i] & 0x3F);
+    }
+
+    if (value < minimum ||
+        value > 0x10FFFF ||
+        (value >= 0xD800 && value <= 0xDFFF))
+        value = UTF32_REPLACEMENT;
+
+    *utf32 = value;
+    return length;
 }
 
 static USHORT
@@ -359,7 +382,7 @@ GetUTF8String(
     USHORT              i = 0;
 
     while (i < bufsize / sizeof(WCHAR)) {
-        i += Utf32FromUtf16(&utf32, &ustring[i]);
+        i += Utf32FromUtf16(&utf32, &ustring[i], bufsize / sizeof(WCHAR) - i);
         bytecount += CountUtf8FromUtf32(utf32);
     }
 
@@ -380,7 +403,7 @@ GetUTF8String(
     bytecount = 0;
     i = 0;
     while (i < bufsize / sizeof(WCHAR)) {
-        i += Utf32FromUtf16(&utf32, &ustring[i]);
+        i += Utf32FromUtf16(&utf32, &ustring[i], bufsize / sizeof(WCHAR) - i);
         bytecount += Utf8FromUtf32(&(utf8->Buffer[bytecount]), utf32);
     }
 
