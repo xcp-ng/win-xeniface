@@ -711,7 +711,7 @@ AccessWmiBuffer(
 
         case WMI_STRING: {
             UCHAR** countstr;
-            ULONG   strsize;
+            size_t  strsize;
             offset = (2 - ((ULONG_PTR)position % 2)) % 2;
             position += offset;
             if (position + sizeof(USHORT) > endbuffer)
@@ -725,7 +725,7 @@ AccessWmiBuffer(
                     overflow = TRUE;
                 strsize += sizeof(USHORT);
             } else {
-                strsize = va_arg(vl, USHORT);
+                strsize = va_arg(vl, size_t);
             }
             if (position + strsize > endbuffer)
                 overflow = TRUE;
@@ -766,7 +766,7 @@ AccessWmiBuffer(
 
         case WMI_STRINGOFFSET: {
             UCHAR** countstr;
-            ULONG   strsize;
+            size_t  strsize;
             ULONG   inpos = va_arg(vl, ULONG);
             UCHAR*  bufferpos = Buffer + inpos;
             if (bufferpos + sizeof(USHORT) > endbuffer)
@@ -780,7 +780,7 @@ AccessWmiBuffer(
                     overflow = TRUE;
                 strsize += sizeof(USHORT);
             } else {
-                strsize = va_arg(vl, USHORT);
+                strsize = va_arg(vl, size_t);
             }
             if (bufferpos + strsize > endbuffer)
                 overflow = TRUE;
