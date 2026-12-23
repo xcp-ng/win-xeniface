@@ -46,10 +46,16 @@
 #include "xenifacedevice.h"
 #include "convdevice.h"
 
+typedef enum {
+    LOG_INFO,
+    LOG_ERROR
+} LOG_LEVEL;
+
 class CXenAgent
 {
 public: // statics
     static void Log(const char* fmt, ...);
+    static void LogError(const char* fmt, ...);
 
     static int ServiceInstall();
     static int ServiceUninstall();
@@ -63,9 +69,6 @@ public: // ctor/dtor
     virtual ~CXenAgent();
 
 public:
-    void EventLog(DWORD evt);
-
-public:
     bool ConvDevicePresent();
 
 private: // service events
@@ -76,13 +79,14 @@ private: // service events
     bool ServiceMainLoop();
 
 private: // service support
+    static void __Log(LOG_LEVEL level, const char* fmt, va_list args);
+
     void SetServiceStatus(DWORD state, DWORD exit = 0, DWORD hint = 0);
     void WINAPI __ServiceMain(int argc, char** argv);
     DWORD WINAPI __ServiceControlHandlerEx(DWORD, DWORD, LPVOID, LPVOID);
 
     SERVICE_STATUS          m_status;
     SERVICE_STATUS_HANDLE   m_handle;
-    HANDLE                  m_evtlog;
     HANDLE                  m_svc_stop;
     CXenIfaceDeviceList     m_xeniface;
     CConvDeviceList         m_conv;

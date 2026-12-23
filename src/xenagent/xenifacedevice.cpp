@@ -39,7 +39,6 @@
 #include "xenifacedevice.h"
 #include "devicelist.h"
 #include "xeniface_ioctls.h"
-#include "messages.h"
 
 #define SERVICES_KEY "SYSTEM\\CurrentControlSet\\Services"
 
@@ -353,7 +352,6 @@ bool CXenIfaceDeviceList::CheckShutdown()
 
     if (type == "poweroff") {
         device->StoreWrite("control/shutdown", "");
-        m_agent->EventLog(EVENT_XENUSER_POWEROFF);
         LogIfRebootPending();
 
         AcquireShutdownPrivilege();
@@ -362,12 +360,11 @@ bool CXenIfaceDeviceList::CheckShutdown()
                                       SHTDN_REASON_MAJOR_OTHER |
                                       SHTDN_REASON_MINOR_ENVIRONMENT |
                                       SHTDN_REASON_FLAG_PLANNED)) {
-            CXenAgent::Log("InitiateSystemShutdownEx failed %08x\n", GetLastError());
+            CXenAgent::LogError("InitiateSystemShutdownEx failed %08x\n", GetLastError());
         }
         return true;
     } else if (type == "reboot") {
         device->StoreWrite("control/shutdown", "");
-        m_agent->EventLog(EVENT_XENUSER_REBOOT);
         LogIfRebootPending();
 
         AcquireShutdownPrivilege();
@@ -376,25 +373,23 @@ bool CXenIfaceDeviceList::CheckShutdown()
                                       SHTDN_REASON_MAJOR_OTHER |
                                       SHTDN_REASON_MINOR_ENVIRONMENT |
                                       SHTDN_REASON_FLAG_PLANNED)) {
-            CXenAgent::Log("InitiateSystemShutdownEx failed %08x\n", GetLastError());
+            CXenAgent::LogError("InitiateSystemShutdownEx failed %08x\n", GetLastError());
         }
         return true;
     } else if (type == "s4") {
         device->StoreWrite("control/shutdown", "");
-        m_agent->EventLog(EVENT_XENUSER_S4);
 
         AcquireShutdownPrivilege();
         if (!SetSystemPowerState(FALSE, FALSE)) {
-            CXenAgent::Log("SetSystemPowerState failed %08x\n", GetLastError());
+            CXenAgent::LogError("SetSystemPowerState failed %08x\n", GetLastError());
         }
         return false;
     } else if (type == "s3") {
         device->StoreWrite("control/shutdown", "");
-        m_agent->EventLog(EVENT_XENUSER_S3);
 
         AcquireShutdownPrivilege();
         if (!SetSuspendState(FALSE, TRUE, FALSE)) {
-            CXenAgent::Log("SetSuspendState failed %08x\n", GetLastError());
+            CXenAgent::LogError("SetSuspendState failed %08x\n", GetLastError());
         }
         return false;
     }
@@ -430,8 +425,6 @@ void CXenIfaceDeviceList::CheckSuspend()
         return;
 
     CXenAgent::Log("Suspend(%ws)\n", device->Path());
-
-    m_agent->EventLog(EVENT_XENUSER_UNSUSPENDED);
 
     // recreate watches, as suspending deactivated the watch
     device->StopSlateModeWatch();

@@ -33,23 +33,61 @@
 #include <stdio.h>
 #include <powrprof.h>
 #include <winuser.h>
+#include <TraceLoggingProvider.h>
+#include <winmeta.h>
 
 #include "service.h"
-#include "messages.h"
 #include "xeniface_ioctls.h"
 
 static CXenAgent s_service;
 
+TRACELOGGING_DEFINE_PROVIDER(AgentTraceLoggingProvider,
+                             SVC_NAME,
+                             // {73A27A59-67B1-56F0-623D-4C3AE802E100}
+                             (0x73A27A59, 0x67B1, 0x56F0, 0x62, 0x3D, 0x4C, 0x3A, 0xE8, 0x02, 0xE1, 0x00));
+
 /*static*/ void CXenAgent::Log(const char* fmt, ...)
 {
-    char message[XENIFACE_LOG_MAX_LENGTH];
     va_list args;
 
     va_start(args, fmt);
-    vsnprintf_s(message, sizeof(message), sizeof(message)/sizeof(message[0]) - 1, fmt, args);
+    __Log(LOG_INFO, fmt, args);
     va_end(args);
+}
+
+/*static*/ void CXenAgent::LogError(const char* fmt, ...)
+{
+    va_list args;
+
+    va_start(args, fmt);
+    __Log(LOG_ERROR, fmt, args);
+    va_end(args);
+}
+
+/*static*/ void CXenAgent::__Log(LOG_LEVEL level, const char* fmt, va_list args)
+{
+    char message[XENIFACE_LOG_MAX_LENGTH];
+
+    vsnprintf_s(message, sizeof(message), sizeof(message)/sizeof(message[0]) - 1, fmt, args);
 
     OutputDebugString(message);
+
+    switch (level) {
+    case LOG_INFO:
+        TraceLoggingWrite(AgentTraceLoggingProvider,
+                          "Information",
+                          TraceLoggingLevel(WINEVENT_LEVEL_INFO),
+                          TraceLoggingString(message, "Info"));
+        break;
+    case LOG_ERROR:
+        TraceLoggingWrite(AgentTraceLoggingProvider,
+                          "Error",
+                          TraceLoggingLevel(WINEVENT_LEVEL_ERROR),
+                          TraceLoggingString(message, "Error"));
+        break;
+    default:
+        break;
+    }
 
     s_service.m_xeniface.Log(message);
 }
@@ -126,7 +164,7 @@ static CXenAgent s_service;
     };
 
     if (!StartServiceCtrlDispatcher(ServiceTable)) {
-        CXenAgent::Log("Failed to start dispatcher\n");
+        CXenAgent::LogError("Failed to start dispatcher\n");
         return -1;
     }
     return 0;
@@ -145,7 +183,7 @@ static CXenAgent s_service;
 #pragma warning(push)
 #pragma warning(disable:4355)
 
-CXenAgent::CXenAgent() noexcept : m_handle(NULL), m_evtlog(NULL),
+CXenAgent::CXenAgent() noexcept : m_handle(NULL),
     m_xeniface(this), m_conv(this)
 {
     m_status.dwServiceType        = SERVICE_WIN32;
@@ -237,24 +275,8 @@ bool CXenAgent::ServiceMainLoop()
         return !m_xeniface.CheckShutdown();
 
     default:
-        CXenAgent::Log("WaitForMultipleObjects failed (%08x)\n", wait);
-        EventLog(EVENT_XENUSER_UNEXPECTED);
+        CXenAgent::LogError("WaitForMultipleObjects failed (%08x)\n", wait);
         return true; // continue loop
-    }
-}
-
-void CXenAgent::EventLog(DWORD evt)
-{
-    if (m_evtlog) {
-        ReportEvent(m_evtlog,
-                    EVENTLOG_SUCCESS,
-                    0,
-                    evt,
-                    NULL,
-                    0,
-                    0,
-                    NULL,
-                    NULL);
     }
 }
 
@@ -280,16 +302,16 @@ void WINAPI CXenAgent::__ServiceMain(int argc, char** argv)
     if (m_handle == NULL)
         return;
 
-    m_evtlog = RegisterEventSource(NULL, SVC_NAME);
+    if (TraceLoggingRegister(AgentTraceLoggingProvider) != ERROR_SUCCESS)
+        CXenAgent::Log("TraceLoggingRegister failed\n");
+
     SetServiceStatus(SERVICE_RUNNING);
 
     OnServiceStart();
     while (ServiceMainLoop()) ;
     OnServiceStop();
 
-    if (m_evtlog)
-        DeregisterEventSource(m_evtlog);
-    m_evtlog = NULL;
+    TraceLoggingUnregister(AgentTraceLoggingProvider);
     SetServiceStatus(SERVICE_STOPPED);
 }
 

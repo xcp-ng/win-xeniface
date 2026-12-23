@@ -39,7 +39,6 @@
 #include "service.h"
 #include "convdevice.h"
 #include "devicelist.h"
-#include "messages.h"
 
 /* 317fc439-3f77-41c8-b09e-08ad63272aa3 */
 DEFINE_GUID(GUID_GPIOBUTTONS_LAPTOPSLATE_INTERFACE, \
@@ -185,8 +184,6 @@ void CConvDeviceList::SetSlateMode(std::string& mode)
 
     if (device == NULL)
         return;
-
-    m_agent->EventLog(EVENT_XENUSER_MODE_SWITCH);
 
     if (mode == "laptop")
         device->SetMode(CCONV_DEVICE_LAPTOP_MODE);
