@@ -59,7 +59,7 @@ static void DebugPrint(const wchar_t* fmt, ...)
     va_list args;
 
     va_start(args, fmt);
-    _vsnwprintf(buffer, BUFFER_SIZE, fmt, args);
+    _vsnwprintf_s(buffer, ARRAYSIZE(buffer), _TRUNCATE, fmt, args);
     va_end(args);
 
     buffer[BUFFER_SIZE] = 0;
