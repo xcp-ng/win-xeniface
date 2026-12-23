@@ -56,4 +56,3 @@
 #define VER_FILESUBTYPE 0
 
 #include "common.ver"
-#include "messages.rc"

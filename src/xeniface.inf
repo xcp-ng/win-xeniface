@@ -49,14 +49,12 @@ XenAgent_CopyFiles = 11
 [SourceDisksFiles]
 xeniface.sys=0,,
 xenagent.exe=0,,
-xenagent.dll=0,,
 
 [XenIface_CopyFiles]
 xeniface.sys
 
 [XenAgent_CopyFiles]
 xenagent_@MAJOR_VERSION@_@MINOR_VERSION@_@MICRO_VERSION@_@BUILD_NUMBER@.exe,xenagent.exe
-xenagent_@MAJOR_VERSION@_@MINOR_VERSION@_@MICRO_VERSION@_@BUILD_NUMBER@.dll,xenagent.dll
 
 [Manufacturer]
 %Vendor%=Inst,NT@INF_ARCH@
@@ -91,7 +89,7 @@ HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"  ; SDDL_DEVOBJ_SYS_ALL_ADM_ALL
 
 [Xeniface_Inst.Services]
 AddService = xeniface, 0x0002, XenIface_Service
-AddService = xenagent, 0x0800, XenAgent_Service,XenAgent_EventLog
+AddService = xenagent, 0x0800, XenAgent_Service
 
 [XenIface_Service]
 DisplayName=%XenIfaceName%
@@ -111,13 +109,6 @@ ServiceType=%SERVICE_WIN32_OWN_PROCESS%
 StartType=%SERVICE_AUTO_START%
 ErrorControl=%SERVICE_ERROR_NORMAL%
 ServiceBinary=%11%\xenagent_@MAJOR_VERSION@_@MINOR_VERSION@_@MICRO_VERSION@_@BUILD_NUMBER@.exe
-
-[XenAgent_EventLog]
-AddReg=XenAgent_AddReg
-
-[XenAgent_AddReg]
-HKR,,EventMessageFile,0x00020000,"%%SystemRoot%%\System32\xenagent_@MAJOR_VERSION@_@MINOR_VERSION@_@MICRO_VERSION@_@BUILD_NUMBER@.dll"
-HKR,,TypesSupported,0x00010001,7
 
 [Strings]
 Vendor="@VENDOR_NAME@"
